@@ -51,7 +51,7 @@
             android:textColor="@color/xb_text_secondary"
             android:textSize="12sp" />
 
-        <!-- Touch Mode 3-Way Switch -->
+        <!-- Touch Mode 2-Way Switch -->
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -69,19 +69,11 @@
             app:singleSelection="true">
 
             <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickModeMouseMap"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="触屏鼠控"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
                 android:id="@+id/chipQuickModeNativeTouch"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="原生触屏"
+                android:text="触控模式"
                 android:textSize="11sp" />
 
             <com.google.android.material.chip.Chip
@@ -89,7 +81,7 @@
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="虚拟触控板"
+                android:text="精准鼠标"
                 android:textSize="11sp" />
         </com.google.android.material.chip.ChipGroup>
 

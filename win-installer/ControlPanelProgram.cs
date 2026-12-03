@@ -217,6 +217,8 @@ namespace XiaobaoDeskApp
                 {
                     RunHidden("schtasks", string.Format("/Create /TN \"XiaobaoDesk-App\" /TR \"\\\"{0}\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F", appExe));
                 }
+
+                RunHidden("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.InterfaceDescription -notmatch 'Wintun|Clash|Mihomo|Virtual|Hyper-V|VMware|Loopback|sing-box') } | Enable-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue\"");
                 return 0;
             }
             catch (Exception ex)
@@ -350,6 +352,7 @@ namespace XiaobaoDeskApp
         private TextBox _tbMobileFp;
         private TextBox _tbPassword;
         private Label _lblStatus;
+        private Label _lblWay2Hint;
         private CheckBox _cbAllowRemote;
         private CheckBox _cbEnableTerminal;
         private ToolStripMenuItem _miTrayAllowRemote;
@@ -383,7 +386,7 @@ namespace XiaobaoDeskApp
             _hostLogPath = Path.Combine(_cfgDir, "host.log");
             _hubLogPath = Path.Combine(_cfgDir, "hub.log");
 
-            Text = "XiaobaoDesk 电脑端控制台 v2.0.1";
+            Text = "XiaobaoDesk 电脑端控制台 v2.0.2";
             ClientSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -446,7 +449,7 @@ namespace XiaobaoDeskApp
 
             var lblHeader = new Label
             {
-                Text = "XiaobaoDesk v2.0.1 零配置远程桌面与无线副屏控制台",
+                Text = "XiaobaoDesk v2.0.2 零配置远程桌面与无线副屏控制台",
                 Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
                 Location = new Point(18, 12),
@@ -553,7 +556,7 @@ namespace XiaobaoDeskApp
             btnCopyPair.Click += (s, e) => CopyMobilePairingCode();
             pnlCard.Controls.Add(btnCopyPair);
 
-            var lblWay2Hint = new Label
+            _lblWay2Hint = new Label
             {
                 Text = "方式二（跨网 / 远程）：扫描左侧二维码，或复制配对码发到手机 App 粘贴导入。",
                 Location = new Point(rx, 154),
@@ -561,7 +564,7 @@ namespace XiaobaoDeskApp
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Font = new Font("Microsoft YaHei UI", 8.5f)
             };
-            pnlCard.Controls.Add(lblWay2Hint);
+            pnlCard.Controls.Add(_lblWay2Hint);
 
             // Status Badges
             var badgeGpu = new Label
@@ -684,11 +687,20 @@ namespace XiaobaoDeskApp
             _cbLocalAddrs = new ComboBox
             {
                 Location = new Point(136, 37),
-                Size = new Size(510, 26),
+                Size = new Size(418, 26),
                 DropDownStyle = ComboBoxStyle.DropDown
             };
             _cbLocalAddrs.TextChanged += (s, e) => { if (_rbLocalHub != null && _rbLocalHub.Checked) UpdateMobilePreview(); };
             _pnlAdvanced.Controls.Add(_cbLocalAddrs);
+
+            var btnRefreshAddr = new Button
+            {
+                Text = "刷新地址",
+                Location = new Point(560, 36),
+                Size = new Size(86, 28)
+            };
+            btnRefreshAddr.Click += (s, e) => RefreshLocalAddresses(true);
+            _pnlAdvanced.Controls.Add(btnRefreshAddr);
 
             _rbRemoteHub = new RadioButton
             {
@@ -976,22 +988,38 @@ namespace XiaobaoDeskApp
             }
         }
 
+        private static readonly string[] ProxyTunKeywords = new string[]
+        {
+            "mihomo", "clash", "meta", "sing-box", "singbox", "wintun",
+            "nekoray", "nekobox", "v2ray", "xray", "hiddify", "karing",
+            "flclash", "utun", "outline", "warp"
+        };
+
         private static bool IsTunAdapter(NetworkInterface ni)
         {
             string name = ni.Name ?? "";
             string desc = ni.Description ?? "";
             string combined = name + " " + desc;
-            return combined.IndexOf("mihomo", StringComparison.OrdinalIgnoreCase) >= 0
-                || combined.IndexOf("clash", StringComparison.OrdinalIgnoreCase) >= 0
-                || combined.IndexOf("wintun", StringComparison.OrdinalIgnoreCase) >= 0
-                || combined.IndexOf("sing-box", StringComparison.OrdinalIgnoreCase) >= 0;
+            for (int i = 0; i < ProxyTunKeywords.Length; i++)
+            {
+                if (combined.IndexOf(ProxyTunKeywords[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void PopulateLocalAddresses()
         {
+            PopulateLocalAddresses(false);
+        }
+
+        private void PopulateLocalAddresses(bool forcePickFresh)
+        {
             _cbLocalAddrs.Items.Clear();
             var ipv6Public = new List<string>();
-            var ipv4Other = new List<string>();
+            var ipv4Public = new List<string>();
             var ipv4Lan = new List<string>();
 
             try
@@ -1014,18 +1042,28 @@ namespace XiaobaoDeskApp
                             if (s.StartsWith("fe80", StringComparison.OrdinalIgnoreCase)
                                 || s.StartsWith("fdfe", StringComparison.OrdinalIgnoreCase)
                                 || s.StartsWith("fd", StringComparison.OrdinalIgnoreCase)
-                                || s.StartsWith("fc", StringComparison.OrdinalIgnoreCase))
+                                || s.StartsWith("fc", StringComparison.OrdinalIgnoreCase)
+                                || s.StartsWith("2001:0:", StringComparison.OrdinalIgnoreCase)
+                                || s.StartsWith("2001:0000:", StringComparison.OrdinalIgnoreCase))
                                 continue;
-                            ipv6Public.Add(string.Format("[{0}]:21116", s));
+                            string ep6 = string.Format("[{0}]:21116", s);
+                            if (!ipv6Public.Contains(ep6)) ipv6Public.Add(ep6);
                         }
                         else if (ip.AddressFamily == AddressFamily.InterNetwork)
                         {
                             string s = ip.ToString();
-                            if (s.StartsWith("169.254.") || s.StartsWith("198.18.") || s.StartsWith("198.19.")) continue;
-                            if (s.StartsWith("192.168.") || s.StartsWith("10.") || s.StartsWith("172."))
-                                ipv4Lan.Add(string.Format("{0}:21116", s));
+                            if (s.StartsWith("169.254.") || s.StartsWith("198.18.") || s.StartsWith("198.19.")
+                                || s == "172.18.0.1" || s == "172.19.0.1")
+                                continue;
+                            string ep4 = string.Format("{0}:21116", s);
+                            if (IsPrivateLanIpv4String(s))
+                            {
+                                if (!ipv4Lan.Contains(ep4)) ipv4Lan.Add(ep4);
+                            }
                             else
-                                ipv4Other.Add(string.Format("{0}:21116", s));
+                            {
+                                if (!ipv4Public.Contains(ep4)) ipv4Public.Add(ep4);
+                            }
                         }
                     }
                 }
@@ -1033,16 +1071,49 @@ namespace XiaobaoDeskApp
             catch { }
 
             foreach (var x in ipv6Public) _cbLocalAddrs.Items.Add(x);
-            foreach (var x in ipv4Other) _cbLocalAddrs.Items.Add(x);
+            foreach (var x in ipv4Public) _cbLocalAddrs.Items.Add(x);
             foreach (var x in ipv4Lan) _cbLocalAddrs.Items.Add(x);
 
-            if (!string.IsNullOrEmpty(_selectedLocalAddr))
+            int matchedIndex = -1;
+            if (!forcePickFresh && !string.IsNullOrEmpty(_selectedLocalAddr))
             {
-                _cbLocalAddrs.Text = _selectedLocalAddr;
+                for (int i = 0; i < _cbLocalAddrs.Items.Count; i++)
+                {
+                    if (string.Equals(Convert.ToString(_cbLocalAddrs.Items[i]), _selectedLocalAddr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedIndex >= 0)
+            {
+                _cbLocalAddrs.SelectedIndex = matchedIndex;
             }
             else if (_cbLocalAddrs.Items.Count > 0)
             {
                 _cbLocalAddrs.SelectedIndex = 0;
+                _selectedLocalAddr = Convert.ToString(_cbLocalAddrs.Items[0]);
+            }
+            else
+            {
+                _selectedLocalAddr = "";
+                _cbLocalAddrs.Text = "";
+            }
+        }
+
+        private void RefreshLocalAddresses(bool notify)
+        {
+            PopulateLocalAddresses(false);
+            UpdateMobilePreview();
+            if (notify)
+            {
+                string cur = ExtractRawAddress(_cbLocalAddrs.Text);
+                string msg = string.IsNullOrEmpty(cur)
+                    ? "未检测到可用本机网卡地址，请检查 Wi-Fi / 以太网连接。"
+                    : string.Format("已刷新本机地址（共 {0} 个），当前选用：\n{1}", _cbLocalAddrs.Items.Count, cur);
+                MessageBox.Show(msg, "XiaobaoDesk v2.0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -1106,6 +1177,50 @@ namespace XiaobaoDeskApp
             return host + ":21118";
         }
 
+        private static bool IsPrivateLanIpv4String(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            IPAddress ip;
+            if (!IPAddress.TryParse(host.Trim(), out ip) || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            return b[0] == 10
+                || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                || (b[0] == 192 && b[1] == 168);
+        }
+
+        private static bool ArePhysicalNicsIpv6Disabled()
+        {
+            try
+            {
+                int physCount = 0;
+                int ipv6EnabledCount = 0;
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType != NetworkInterfaceType.Ethernet &&
+                        ni.NetworkInterfaceType != NetworkInterfaceType.Wireless80211)
+                        continue;
+                    if (IsTunAdapter(ni)) continue;
+                    string combined = ((ni.Name ?? "") + " " + (ni.Description ?? "")).ToLowerInvariant();
+                    if (combined.Contains("hyper-v") || combined.Contains("vethernet") ||
+                        combined.Contains("vmware") || combined.Contains("virtualbox") ||
+                        combined.Contains("radmin") || combined.Contains("loopback") ||
+                        combined.Contains("virtual") || combined.Contains("bluetooth"))
+                        continue;
+                    physCount++;
+                    if (ni.Supports(NetworkInterfaceComponent.IPv6))
+                    {
+                        ipv6EnabledCount++;
+                    }
+                }
+                return physCount > 0 && ipv6EnabledCount == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void UpdateMobilePreview()
         {
             if (_rbLocalHub.Checked)
@@ -1117,6 +1232,24 @@ namespace XiaobaoDeskApp
             {
                 _tbMobileAddr.Text = _tbRemoteAddr.Text.Trim();
                 _tbMobileFp.Text = _tbRemoteFp.Text.Trim();
+            }
+            if (_lblWay2Hint != null)
+            {
+                if (_rbLocalHub.Checked && ArePhysicalNicsIpv6Disabled())
+                {
+                    _lblWay2Hint.Text = "检测到本机网卡 IPv6 协议已被关闭（可能被代理或系统设置禁用），可点下方「修复」恢复，或检查路由器 IPv6。";
+                    _lblWay2Hint.ForeColor = Color.FromArgb(180, 83, 9);
+                }
+                else if (_rbLocalHub.Checked && IsPrivateLanIpv4String(ExtractHostPart(_tbMobileAddr.Text)))
+                {
+                    _lblWay2Hint.Text = "提示：当前为局域网内网地址，仅限同 Wi-Fi / 同热点直连；跨网直连需开启路由器公网 IPv6 或配置自建服务端。";
+                    _lblWay2Hint.ForeColor = Color.FromArgb(180, 83, 9);
+                }
+                else
+                {
+                    _lblWay2Hint.Text = "方式二（跨网 / 远程）：扫描左侧二维码，或复制配对码发到手机 App 粘贴导入。";
+                    _lblWay2Hint.ForeColor = Color.FromArgb(100, 116, 139);
+                }
             }
             RefreshQrCodePreview();
         }
@@ -1200,16 +1333,33 @@ namespace XiaobaoDeskApp
                 ? _tbPassword.Text.Trim()
                 : _hostPassword;
             string localSel = _cbLocalAddrs != null ? ExtractRawAddress(_cbLocalAddrs.Text) : _selectedLocalAddr;
-            string directAddr = BuildDirectAddress(!string.IsNullOrEmpty(localSel) ? localSel : addr);
+            string primaryDirect = BuildDirectAddress(!string.IsNullOrEmpty(localSel) ? localSel : addr);
+
+            var directList = new List<string>();
+            if (!string.IsNullOrEmpty(primaryDirect))
+            {
+                directList.Add(primaryDirect);
+            }
+            if (_cbLocalAddrs != null)
+            {
+                for (int i = 0; i < _cbLocalAddrs.Items.Count && directList.Count < 3; i++)
+                {
+                    string itemDirect = BuildDirectAddress(Convert.ToString(_cbLocalAddrs.Items[i]));
+                    if (!string.IsNullOrEmpty(itemDirect) && !directList.Contains(itemDirect))
+                    {
+                        directList.Add(itemDirect);
+                    }
+                }
+            }
 
             var profile = new Dictionary<string, object>();
             profile["name"] = Environment.MachineName;
             profile["hubAddress"] = addr;
             profile["hostId"] = "default-host";
             profile["certFingerprint"] = fp;
-            if (!string.IsNullOrEmpty(directAddr))
+            if (directList.Count > 0)
             {
-                profile["directAddress"] = directAddr;
+                profile["directAddress"] = string.Join(",", directList.ToArray());
             }
             if (!string.IsNullOrEmpty(_hostCertFp))
             {
@@ -1218,13 +1368,22 @@ namespace XiaobaoDeskApp
             profile["password"] = pwd;
             profile["hubSecret"] = (_mode == "remote_hub") ? _remoteHubSecret : pwd;
             profile["superScreen"] = false;
-            profile["fps"] = 120;
-            profile["codec"] = "hevc";
-            profile["bitrateMbps"] = 16;
+            profile["resolution"] = "720p";
+            profile["fps"] = 30;
+            profile["codec"] = "h264";
+            profile["bitrateMbps"] = 6;
 
             string jsonStr = _json.Serialize(profile);
             string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(jsonStr)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
-            return "xiaobaodesk://import?data=" + b64;
+            string uri = "xiaobaodesk://import?data=" + b64;
+            if (uri.Length > 820 && !string.IsNullOrEmpty(primaryDirect) && directList.Count > 1)
+            {
+                profile["directAddress"] = primaryDirect;
+                jsonStr = _json.Serialize(profile);
+                b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(jsonStr)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+                uri = "xiaobaodesk://import?data=" + b64;
+            }
+            return uri;
         }
 
         private void RefreshQrCodePreview()
@@ -1251,6 +1410,7 @@ namespace XiaobaoDeskApp
 
         private void CopyMobilePairingCode()
         {
+            PopulateLocalAddresses(false);
             SaveAndApplyConfig();
             string errMsg;
             string code = BuildPairingCode(out errMsg);
@@ -1439,7 +1599,7 @@ namespace XiaobaoDeskApp
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 string outFile = Path.Combine(desktop, string.Format("XiaobaoDesk-PC-log-{0}.txt", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
                 var sb = new StringBuilder();
-                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.1) =====");
+                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.2) =====");
                 sb.AppendLine("GeneratedAt: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("OSVersion: " + Environment.OSVersion.VersionString);
                 sb.AppendLine("AppDir: " + _appDir);
@@ -1460,7 +1620,7 @@ namespace XiaobaoDeskApp
                                 ips.Add(ua.Address.ToString());
                             }
                         }
-                        sb.AppendLine(string.Format("  {0} (TUN={1}): {2}", ni.Name, IsTunAdapter(ni), string.Join(", ", ips.ToArray())));
+                        sb.AppendLine(string.Format("  {0} (TUN={1}, IPv6Enabled={2}): {3}", ni.Name, IsTunAdapter(ni), ni.Supports(NetworkInterfaceComponent.IPv6), string.Join(", ", ips.ToArray())));
                     }
                 }
                 catch (Exception ex) { sb.AppendLine("  Error: " + ex.Message); }
@@ -1489,7 +1649,7 @@ namespace XiaobaoDeskApp
                     Process.Start("explorer.exe", string.Format("/select,\"{0}\"", outFile));
                 }
                 catch { }
-                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

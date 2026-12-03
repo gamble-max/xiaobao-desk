@@ -68,6 +68,26 @@ func IsFakeOrUnusableEndpointIP(ip net.IP) bool {
 	return fakeIPv6Net.Contains(ip) || teredoV6Net.Contains(ip)
 }
 
+// PhysicalIPv6Binding describes a physical network adapter's public IPv6 address and interface index.
+type PhysicalIPv6Binding struct {
+	IP      net.IP
+	IfIndex uint32
+	Name    string
+}
+
+// IsGlobalUnicastPhysicalIPv6 reports whether ip is a global unicast 2000::/3 IPv6 address
+// suitable for inbound P2P/hub listening (excluding link-local, ULA fc00::/7, Teredo, and fake-IPs).
+func IsGlobalUnicastPhysicalIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil || IsFakeOrUnusableEndpointIP(ip) {
+		return false
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return false
+	}
+	return (ip16[0] & 0xE0) == 0x20
+}
+
 // isLocalOrVirtualLANIP returns true if ip is loopback or belongs to any
 // non-TUN local interface subnet (including LAN, Radmin VPN, Tailscale, ZeroTier).
 func isLocalOrVirtualLANIP(ip net.IP) bool {

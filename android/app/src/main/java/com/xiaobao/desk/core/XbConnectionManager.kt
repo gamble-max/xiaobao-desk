@@ -44,6 +44,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -55,6 +56,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -148,6 +150,8 @@ class XbConnectionManager(context: Context) {
     private var activeIn: DataInputStream? = null
     private var connectJob: Job? = null
     private var currentConfig: ConnectionConfig? = null
+    private val connectGeneration = AtomicLong(0L)
+    private val activeDialSockets = Collections.synchronizedSet(mutableSetOf<Socket>())
 
     @Volatile
     private var manualDisconnect = true
@@ -189,6 +193,7 @@ class XbConnectionManager(context: Context) {
 
     fun connect(config: ConnectionConfig) {
         disconnect()
+        val gen = connectGeneration.incrementAndGet()
         manualDisconnect = false
         currentConfig = config
         _lastError.value = null
@@ -202,7 +207,7 @@ class XbConnectionManager(context: Context) {
         DiagnosticLog.i(
             tag,
             "connect() start hub=${config.hubHost.ifBlank { "(none)" }}:${config.hubPort} " +
-                "direct=${config.directHostOverride.ifBlank { "(none)" }}:${config.directPort} " +
+                "direct=${config.directHostOverride.ifBlank { "(none)" }} " +
                 "hostId=${config.hostId} allowRelay=${config.allowRelay} " +
                 "enc=${config.width}x${config.height}@${config.fps} codec=${config.codec} " +
                 "hubFpLen=${config.hubCertSha256.length} hostFpLen=${config.hostCertSha256.length} pwdSet=${config.password.isNotEmpty()}"
@@ -210,27 +215,34 @@ class XbConnectionManager(context: Context) {
 
         connectJob = scope.launch {
             var attempt = 0
-            while (!manualDisconnect && isActive) {
+            while (!manualDisconnect && isActive && connectGeneration.get() == gen) {
                 try {
                     establishSession(config)
                     DiagnosticLog.i(tag, "establishSession returned cleanly (attempt=$attempt)")
-                    if (manualDisconnect) break
+                    if (manualDisconnect || connectGeneration.get() != gen) break
                 } catch (e: Exception) {
-                    if (manualDisconnect) break
-                    DiagnosticLog.w(tag, "Session ended/failed (attempt=$attempt)", e)
-                    _lastError.value = e.message ?: "Connection failed"
+                    if (manualDisconnect || connectGeneration.get() != gen) break
+                    val friendlyErr = diagnoseConnectionFailure(config, e)
+                    DiagnosticLog.w(tag, "Session ended/failed (attempt=$attempt) | hint=$friendlyErr", e)
+                    _lastError.value = friendlyErr
                 } finally {
-                    closeActiveSocket()
+                    if (connectGeneration.get() == gen) {
+                        closeActiveSocket()
+                    }
                 }
 
-                if (manualDisconnect || !isActive) break
+                if (manualDisconnect || !isActive || connectGeneration.get() != gen) break
+                val maxAttempts = if (isDeterministicUnreachableLan(config)) 1 else 12
                 attempt++
-                if (attempt > 12) {
-                    DiagnosticLog.e(tag, "Max reconnect attempts reached (attempt=$attempt), giving up")
-                    _connectionPath.value = ConnectionPath.NONE
-                    _connectionState.value = ConnectionState.ERROR
+                if (attempt > maxAttempts) {
+                    DiagnosticLog.e(tag, "Max reconnect attempts reached (attempt=$attempt, max=$maxAttempts), giving up")
+                    if (connectGeneration.get() == gen) {
+                        _connectionPath.value = ConnectionPath.NONE
+                        _connectionState.value = ConnectionState.ERROR
+                    }
                     break
                 }
+                if (connectGeneration.get() != gen) break
                 _connectionPath.value = ConnectionPath.NONE
                 _connectionState.value = ConnectionState.CONNECTING
                 val backoffMs = when (attempt) {
@@ -241,17 +253,20 @@ class XbConnectionManager(context: Context) {
                 }
                 DiagnosticLog.i(tag, "Scheduling reconnect attempt=$attempt after ${backoffMs}ms")
                 delay(backoffMs)
+                if (connectGeneration.get() != gen) break
             }
         }
     }
 
     fun disconnect() {
+        connectGeneration.incrementAndGet()
         manualDisconnect = true
         unregisterNetworkCallback()
         connectJob?.cancel()
         connectJob = null
         pendingMovePayload.set(null)
         moveFlushScheduled.set(false)
+        closeAllDialSockets()
         closeActiveSocket()
         _connectionState.value = ConnectionState.DISCONNECTED
         _connectionPath.value = ConnectionPath.NONE
@@ -405,6 +420,149 @@ class XbConnectionManager(context: Context) {
             }
         }
         return false
+    }
+
+    private fun trackDialSocket(s: Socket) {
+        activeDialSockets.add(s)
+    }
+
+    private fun untrackDialSocket(s: Socket) {
+        activeDialSockets.remove(s)
+    }
+
+    private fun closeAllDialSockets() {
+        val copy = synchronized(activeDialSockets) {
+            val list = activeDialSockets.toList()
+            activeDialSockets.clear()
+            list
+        }
+        for (s in copy) {
+            try {
+                s.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun isPrivateLanIpv4(addr: InetAddress): Boolean {
+        if (addr !is Inet4Address) return false
+        val b = addr.address
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        return b0 == 10 ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 192 && b1 == 168)
+    }
+
+    private fun isHotspotOrTetherInterface(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("ap_br") ||
+            n.startsWith("swlan") ||
+            n.startsWith("softap") ||
+            n.startsWith("wlan_ap") ||
+            n.startsWith("rndis") ||
+            n.startsWith("usb") ||
+            n.startsWith("bt-pan")
+    }
+
+    private fun hasActiveVpn(): Boolean {
+        val cm = connectivityManager ?: return false
+        val activeCaps = runCatching { cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
+        if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return true
+        val networks = runCatching { cm.allNetworks }.getOrNull() ?: return false
+        return networks.any { net ->
+            runCatching { cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }.getOrNull() == true
+        }
+    }
+
+    private fun hasWifiOrEthernet(): Boolean {
+        val cm = connectivityManager ?: return false
+        val networks = runCatching { cm.allNetworks }.getOrNull() ?: return false
+        return networks.any { net ->
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@any false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        }
+    }
+
+    private fun findLocalSubnetInterfaceAddress(target: InetAddress): Pair<String, InetAddress>? {
+        val nis = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+        while (nis.hasMoreElements()) {
+            val ni = nis.nextElement()
+            if (!ni.isUp || ni.isLoopback) continue
+            val n = ni.name.lowercase()
+            if (n.contains("tun") || n.contains("ppp")) continue
+            for (ia in ni.interfaceAddresses) {
+                val localAddr = ia.address ?: continue
+                if (target is Inet4Address && localAddr is Inet4Address) {
+                    val prefixLen = ia.networkPrefixLength.toInt()
+                    if (prefixLen in 1..30) {
+                        val mask = -1 shl (32 - prefixLen)
+                        val localInt = ByteBuffer.wrap(localAddr.address).int
+                        val targetInt = ByteBuffer.wrap(target.address).int
+                        if ((localInt and mask) == (targetInt and mask)) {
+                            return ni.name to localAddr
+                        }
+                    }
+                } else if (target is Inet6Address && localAddr is Inet6Address &&
+                    isHotspotOrTetherInterface(ni.name) &&
+                    isGlobalUnicastIpv6(target) &&
+                    isGlobalUnicastIpv6(localAddr)
+                ) {
+                    val lb = localAddr.address
+                    val tb = target.address
+                    if ((0 until 8).all { lb[it] == tb[it] }) {
+                        return ni.name to localAddr
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractConfiguredTargetHosts(config: ConnectionConfig): List<String> {
+        val out = mutableListOf<String>()
+        if (config.hubHost.isNotBlank()) {
+            out.add(config.hubHost.trim())
+        }
+        if (config.directHostOverride.isNotBlank()) {
+            val tokens = config.directHostOverride.split(',', ';', ' ', '\n', '\t')
+            for (tok in tokens) {
+                val ep = parseHostPort(tok, config.directPort) ?: continue
+                if (ep.first.isNotBlank()) {
+                    out.add(ep.first)
+                }
+            }
+        }
+        return out.distinct()
+    }
+
+    private fun isDeterministicUnreachableLan(config: ConnectionConfig): Boolean {
+        val hosts = extractConfiguredTargetHosts(config)
+        if (hosts.isEmpty()) return false
+        if (hasWifiOrEthernet()) return false
+        for (h in hosts) {
+            if (!h.matches(LITERAL_IPV4_REGEX)) return false
+            val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return false
+            if (!isPrivateLanIpv4(addr)) return false
+            if (findLocalSubnetInterfaceAddress(addr) != null) return false
+        }
+        return true
+    }
+
+    private fun diagnoseConnectionFailure(config: ConnectionConfig, err: Throwable): String {
+        if (isDeterministicUnreachableLan(config)) {
+            val targets = extractConfiguredTargetHosts(config).joinToString()
+            return "目标为局域网内网地址 ($targets)，但手机未连接同一 Wi-Fi（当前为蜂窝/VPN 网络）。" +
+                "请将手机连至同一 Wi-Fi 并关闭 VPN；若电脑连了手机热点，请在电脑端点击「刷新地址」后重新扫码；" +
+                "跨网直连请确保两端开启公网 IPv6 或配置自建服务端"
+        }
+        if (hasActiveVpn() && (err is SSLHandshakeException || err.cause is java.io.EOFException)) {
+            return "TLS 握手被断开（检测到手机开启了 VPN/代理，可能拦截了连接或目标不可达）。请暂时关闭 VPN 或将 XiaobaoDesk 加入代理分流白名单后重试"
+        }
+        return err.message ?: "Connection failed"
     }
 
     private fun resolveHostAddresses(host: String, physNet: Network?): Array<InetAddress> {
@@ -1467,7 +1625,12 @@ class XbConnectionManager(context: Context) {
         if (supported.isNotEmpty()) {
             socket.enabledProtocols = supported
         }
-        socket.startHandshake()
+        trackDialSocket(socket)
+        try {
+            socket.startHandshake()
+        } finally {
+            untrackDialSocket(socket)
+        }
         rawSocket.soTimeout = 4500
         return socket
     }
@@ -1478,26 +1641,78 @@ class XbConnectionManager(context: Context) {
         timeoutMs: Int,
         physNet: Network?
     ): Socket {
-        if (physNet != null) {
+        val literalIp = if (host.matches(LITERAL_IPV4_REGEX) || host.contains(':')) {
+            runCatching { InetAddress.getByName(host) }.getOrNull()
+        } else {
+            null
+        }
+
+        // Priority 1: Direct local subnet bind for Hotspot / USB tether (e.g. ap_br_wlan2)
+        if (literalIp != null) {
+            val localMatch = findLocalSubnetInterfaceAddress(literalIp)
+            if (localMatch != null && (isHotspotOrTetherInterface(localMatch.first) || physNet == null)) {
+                var hotspotSock: Socket? = null
+                try {
+                    hotspotSock = Socket()
+                    trackDialSocket(hotspotSock)
+                    hotspotSock.bind(InetSocketAddress(localMatch.second, 0))
+                    hotspotSock.connect(InetSocketAddress(literalIp, port), timeoutMs)
+                    untrackDialSocket(hotspotSock)
+                    return hotspotSock
+                } catch (e: Exception) {
+                    hotspotSock?.let {
+                        untrackDialSocket(it)
+                        try { it.close() } catch (_: Exception) {}
+                    }
+                    Log.w(tag, "Hotspot/local subnet bind failed on ${localMatch.first} for $host:$port: ${e.message}")
+                }
+            }
+        }
+
+        val physCaps = physNet?.let { runCatching { connectivityManager?.getNetworkCapabilities(it) }.getOrNull() }
+        val isCellularOnly = physCaps != null &&
+            physCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+
+        // Priority 2: Physical network bypass (skip binding private LAN IPv4 directly onto cellular)
+        if (physNet != null && !(isCellularOnly && literalIp != null && isPrivateLanIpv4(literalIp))) {
             var boundSock: Socket? = null
             try {
                 val addrs = resolveHostAddresses(host, physNet)
                 val targetAddr = addrs.firstOrNull() ?: InetAddress.getByName(host)
                 boundSock = Socket()
+                trackDialSocket(boundSock)
                 physNet.bindSocket(boundSock)
                 boundSock.connect(InetSocketAddress(targetAddr, port), timeoutMs)
+                untrackDialSocket(boundSock)
                 return boundSock
             } catch (e: Exception) {
-                try {
-                    boundSock?.close()
-                } catch (_: Exception) {
+                boundSock?.let {
+                    untrackDialSocket(it)
+                    try { it.close() } catch (_: Exception) {}
                 }
                 Log.w(tag, "Physical network bind/connect failed for $host:$port, falling back to default socket: ${e.message}")
             }
         }
+
+        // Priority 3: Default system socket fallback
+        val fallbackTimeout = if (isCellularOnly && literalIp != null && isPrivateLanIpv4(literalIp)) {
+            minOf(timeoutMs, 1500)
+        } else {
+            timeoutMs
+        }
         val fallbackSock = Socket()
-        fallbackSock.connect(InetSocketAddress(InetAddress.getByName(host), port), timeoutMs)
-        return fallbackSock
+        trackDialSocket(fallbackSock)
+        return try {
+            fallbackSock.connect(InetSocketAddress(InetAddress.getByName(host), port), fallbackTimeout)
+            untrackDialSocket(fallbackSock)
+            fallbackSock
+        } catch (e: Exception) {
+            untrackDialSocket(fallbackSock)
+            try { fallbackSock.close() } catch (_: Exception) {}
+            throw e
+        }
     }
 
     private fun hmacSha256Hex(nonce: String, secret: String): String {
@@ -1508,6 +1723,7 @@ class XbConnectionManager(context: Context) {
 
     companion object {
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+        private val LITERAL_IPV4_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
 
         fun parseHostPort(endpoint: String, defaultPort: Int): Pair<String, Int>? {
             val trimmed = endpoint.trim()

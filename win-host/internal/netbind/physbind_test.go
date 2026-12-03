@@ -122,3 +122,25 @@ func TestDialContextAndUDPLoopback(t *testing.T) {
 		t.Logf("findActivePhysicalAdapter: ifIndex4=%d ifIndex6=%d ip4=%v ip6=%v", if4, if6, ip4, ip6)
 	}
 }
+
+func TestIsGlobalUnicastPhysicalIPv6AndBindings(t *testing.T) {
+	valid := []string{"2408:8422:c134:b5f0::1", "240e:390:1234::5", "2001:da8:100::2"}
+	for _, s := range valid {
+		if !IsGlobalUnicastPhysicalIPv6(net.ParseIP(s)) {
+			t.Errorf("expected %s to be accepted as global unicast physical IPv6", s)
+		}
+	}
+	invalid := []string{"192.168.1.1", "fe80::1", "fd00::1", "fc00::1", "::1", "::", "fdfe:dcba::1", "2001:0:2851::1"}
+	for _, s := range invalid {
+		if IsGlobalUnicastPhysicalIPv6(net.ParseIP(s)) {
+			t.Errorf("expected %s to be rejected as global unicast physical IPv6", s)
+		}
+	}
+
+	bindings := ListPhysicalPublicIPv6Bindings()
+	for _, b := range bindings {
+		if !IsGlobalUnicastPhysicalIPv6(b.IP) || b.IfIndex == 0 {
+			t.Errorf("unexpected binding entry: %+v", b)
+		}
+	}
+}

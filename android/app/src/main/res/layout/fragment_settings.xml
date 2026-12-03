@@ -54,25 +54,18 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipSetModeMouseMap"
-                        style="@style/Widget.Material3.Chip.Filter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="触屏鼠控" />
-
-                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipSetModeNativeTouch"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="原生触屏" />
+                        android:text="触控模式" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chipSetModeTrackpad"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="虚拟触控板" />
+                        android:text="精准鼠标" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
@@ -433,7 +426,7 @@
             android:layout_height="wrap_content"
             android:gravity="center"
             android:paddingVertical="8dp"
-            android:text="当前版本: XiaobaoDesk v2.0.1"
+            android:text="当前版本: XiaobaoDesk v2.0.2"
             android:textColor="@color/xb_text_muted"
             android:textSize="12sp" />
     </LinearLayout>

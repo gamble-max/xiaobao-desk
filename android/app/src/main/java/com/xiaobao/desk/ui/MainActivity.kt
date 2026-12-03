@@ -56,7 +56,8 @@ class MainActivity : AppCompatActivity() {
         tvStatusBadge = findViewById(R.id.tvConnectionBadge)
         viewStatusDot = findViewById(R.id.viewStatusDot)
         topBar = tvStatusBadge.parent as LinearLayout
-        findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v2.0.0"
+        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "2.0.2"
+        findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v$appVer"
 
         if (savedInstanceState == null) {
             showTabFragment(ConnectionFragment())

@@ -123,8 +123,6 @@ fun resolutionTierDimensions(tier: String): Pair<Int, Int> = when (normalizeReso
 }
 
 fun normalizeTouchMode(mode: String): String = when (mode.trim().lowercase()) {
-    "mouse_map" -> "mouse_map"
-    "native_touch" -> "native_touch"
     "trackpad" -> "trackpad"
     else -> "native_touch"
 }

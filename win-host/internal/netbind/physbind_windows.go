@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/bits"
 	"net"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -362,6 +363,114 @@ func DialContext(ctx context.Context, network, address string, timeout time.Dura
 // FindPhysicalIPs returns (ifIndex4, ifIndex6, physIP4, physIP6) of the active physical WAN adapter.
 func FindPhysicalIPs() (uint32, uint32, net.IP, net.IP) {
 	return findActivePhysicalAdapter()
+}
+
+// ListPhysicalPublicIPv6Bindings enumerates active physical WAN adapters' global unicast IPv6
+// addresses along with each adapter's Windows IPv6 interface index (skipping TUN/VM adapters).
+func ListPhysicalPublicIPv6Bindings() []PhysicalIPv6Binding {
+	size := uint32(16 * 1024)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, size)
+		r1, _, _ := procGetAdaptersAddrs.Call(
+			uintptr(syscall.AF_UNSPEC),
+			uintptr(gaaFlagIncludeGateways),
+			0,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+		)
+		if r1 == uintptr(syscall.ERROR_BUFFER_OVERFLOW) {
+			continue
+		}
+		if r1 != 0 {
+			return nil
+		}
+
+		var out []PhysicalIPv6Binding
+		seen := make(map[string]struct{})
+		for cur := (*ipAdapterAddresses)(unsafe.Pointer(&buf[0])); cur != nil; cur = cur.Next {
+			if cur.OperStatus != ifOperStatusUp {
+				continue
+			}
+			if cur.IfType == ifTypeLoopback || cur.IfType == ifTypeTunnel {
+				continue
+			}
+			if cur.FirstGatewayAddress == 0 || cur.Ipv6IfIndex == 0 {
+				continue
+			}
+			friendly := utf16PtrToString(cur.FriendlyName)
+			desc := utf16PtrToString(cur.Description)
+			ips := extractUnicastIPs(cur.FirstUnicastAddress)
+			if IsProxyTunInterface(friendly, ips) || IsProxyTunInterface(desc, nil) {
+				continue
+			}
+			lowerDesc := strings.ToLower(friendly + " " + desc)
+			if strings.Contains(lowerDesc, "radmin") || strings.Contains(lowerDesc, "hyper-v") ||
+				strings.Contains(lowerDesc, "vethernet") || strings.Contains(lowerDesc, "vmware") ||
+				strings.Contains(lowerDesc, "virtualbox") || strings.Contains(lowerDesc, "tailscale") ||
+				strings.Contains(lowerDesc, "zerotier") || strings.Contains(lowerDesc, "hamachi") ||
+				strings.Contains(lowerDesc, "teredo") || strings.Contains(lowerDesc, "wi-fi direct") {
+				continue
+			}
+			for _, ip := range ips {
+				if !IsGlobalUnicastPhysicalIPv6(ip) {
+					continue
+				}
+				key := ip.String()
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				out = append(out, PhysicalIPv6Binding{
+					IP:      ip,
+					IfIndex: cur.Ipv6IfIndex,
+					Name:    friendly,
+				})
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func makeIPv6ListenControl(ifIndex uint32) func(network, address string, c syscall.RawConn) error {
+	return func(network, address string, c syscall.RawConn) error {
+		var sockErr error
+		if err := c.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+			if ifIndex != 0 {
+				sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, ipv6UnicastIfOpt, int(ifIndex))
+			}
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}
+}
+
+// ListenPhysicalIPv6TCP opens a TCPv6 listener on [ip]:port with IPV6_UNICAST_IF pinned to ifIndex
+// so inbound SYN-ACK and stream traffic bypasses Wintun IPv6 default routes.
+func ListenPhysicalIPv6TCP(ctx context.Context, ip net.IP, port int, ifIndex uint32) (net.Listener, error) {
+	lc := net.ListenConfig{
+		Control: makeIPv6ListenControl(ifIndex),
+	}
+	return lc.Listen(ctx, "tcp6", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+}
+
+// ListenPhysicalIPv6UDP opens a UDPv6 socket on [ip]:port with IPV6_UNICAST_IF pinned to ifIndex.
+func ListenPhysicalIPv6UDP(ctx context.Context, ip net.IP, port int, ifIndex uint32) (*net.UDPConn, error) {
+	lc := net.ListenConfig{
+		Control: makeIPv6ListenControl(ifIndex),
+	}
+	pc, err := lc.ListenPacket(ctx, "udp6", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	uc, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("netbind: expected *net.UDPConn")
+	}
+	return uc, nil
 }
 
 // ListenReuseTCP opens a TCP listener with SO_REUSEADDR enabled on address.

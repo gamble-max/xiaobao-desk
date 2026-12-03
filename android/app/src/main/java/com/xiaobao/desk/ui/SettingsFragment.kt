@@ -69,12 +69,17 @@ class SettingsFragment : Fragment() {
 
         bindFromStore()
 
+        val verName = runCatching {
+            requireContext().packageManager.getPackageInfo(requireContext().packageName, 0).versionName
+        }.getOrNull() ?: "2.0.2"
+        view.findViewById<TextView>(R.id.tvAppVersionInfo).text = "当前版本: XiaobaoDesk v$verName"
+
         fun persist() {
             if (bindingUi) return
-            val touchMode = when (cgTouchMode.checkedChipId) {
-                R.id.chipSetModeNativeTouch -> "native_touch"
-                R.id.chipSetModeTrackpad -> "trackpad"
-                else -> "mouse_map"
+            val touchMode = if (cgTouchMode.checkedChipId == R.id.chipSetModeTrackpad) {
+                "trackpad"
+            } else {
+                "native_touch"
             }
             val resolution = when (cgResolution.checkedChipId) {
                 R.id.chipSetRes480p -> "480p"
@@ -181,9 +186,8 @@ class SettingsFragment : Fragment() {
         bindingUi = true
         val s = store.load()
         when (normalizeTouchMode(s.defaultTouchMode)) {
-            "native_touch" -> cgTouchMode.check(R.id.chipSetModeNativeTouch)
             "trackpad" -> cgTouchMode.check(R.id.chipSetModeTrackpad)
-            else -> cgTouchMode.check(R.id.chipSetModeMouseMap)
+            else -> cgTouchMode.check(R.id.chipSetModeNativeTouch)
         }
         swAutoHideToolbar.isChecked = s.autoHideToolbar
         val snappedSens = ((s.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).toInt() / 10f)

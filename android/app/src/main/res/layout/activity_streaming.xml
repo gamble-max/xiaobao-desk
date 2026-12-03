@@ -10,7 +10,8 @@
     <FrameLayout
         android:id="@+id/streamRoot"
         android:layout_width="match_parent"
-        android:layout_height="match_parent">
+        android:layout_height="match_parent"
+        android:splitMotionEvents="true">
 
         <SurfaceView
             android:id="@+id/streamSurfaceView"
@@ -119,13 +120,13 @@
             android:textSize="11sp"
             android:visibility="gone" />
 
-        <!-- Floating Virtual Mouse Action Bar -->
+        <!-- Floating Virtual Mouse Action Bar (Bottom-Left for Left-Hand Thumb) -->
         <LinearLayout
             android:id="@+id/llVirtualMouseBar"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_gravity="bottom|end"
-            android:layout_marginEnd="16dp"
+            android:layout_gravity="bottom|start"
+            android:layout_marginStart="16dp"
             android:layout_marginBottom="16dp"
             android:background="@drawable/bg_floating_pill"
             android:gravity="center_vertical"
@@ -138,9 +139,9 @@
                 android:id="@+id/btnVMouseLeft"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="40dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="12dp"
                 android:text="左键"
                 android:textColor="@color/xb_text_primary"
                 android:textSize="12sp" />
@@ -149,9 +150,9 @@
                 android:id="@+id/btnVMouseWheelUp"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="40dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
+                android:paddingHorizontal="10dp"
                 android:text="滚轮↑"
                 android:textColor="@color/xb_primary"
                 android:textSize="12sp" />
@@ -160,9 +161,9 @@
                 android:id="@+id/btnVMouseWheelDown"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="40dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
+                android:paddingHorizontal="10dp"
                 android:text="滚轮↓"
                 android:textColor="@color/xb_primary"
                 android:textSize="12sp" />
@@ -171,9 +172,9 @@
                 android:id="@+id/btnVMouseRight"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="40dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="12dp"
                 android:text="右键"
                 android:textColor="@color/xb_text_primary"
                 android:textSize="12sp" />

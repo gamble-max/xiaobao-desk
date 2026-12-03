@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"xiaobaodesk/hub/internal/config"
 	"xiaobaodesk/hub/internal/hub"
+	"xiaobaodesk/hub/internal/netbind"
 	"xiaobaodesk/hub/internal/tlsutil"
 )
 
@@ -70,6 +74,18 @@ func main() {
 	logger := log.New(os.Stdout, "[xb-hub] ", log.LstdFlags)
 	logger.Printf("starting xb-hub on %s (cert_sha256=%s)", cfg.ListenAddr, fp)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := hub.NewServer(cfg, tlsutil.ServerTLSConfig(cert), logger)
+
+	host, portStr, splitErr := net.SplitHostPort(cfg.ListenAddr)
+	port, _ := strconv.Atoi(portStr)
+	if runtime.GOOS == "windows" && splitErr == nil && (host == "" || host == "::" || host == "0.0.0.0") && port > 0 {
+		serveWindowsBypassTUN(ctx, srv, logger, port)
+		return
+	}
+
 	tcpLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		log.Fatalf("tcp listen %s: %v", cfg.ListenAddr, err)
@@ -79,11 +95,6 @@ func main() {
 		_ = tcpLn.Close()
 		log.Fatalf("udp listen %s: %v", cfg.ListenAddr, err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	srv := hub.NewServer(cfg, tlsutil.ServerTLSConfig(cert), logger)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -107,4 +118,145 @@ func main() {
 	_ = tcpLn.Close()
 	_ = udpPC.Close()
 	wg.Wait()
+}
+
+type hubBoundV6 struct {
+	tcpLn   net.Listener
+	udpConn *net.UDPConn
+	ifIndex uint32
+}
+
+func serveWindowsBypassTUN(ctx context.Context, srv *hub.Server, logger *log.Logger, port int) {
+	addr4 := fmt.Sprintf("0.0.0.0:%d", port)
+	tcpLn4, err := net.Listen("tcp4", addr4)
+	if err != nil {
+		log.Fatalf("tcp4 listen %s: %v", addr4, err)
+	}
+	udpPC4, err := net.ListenPacket("udp4", addr4)
+	if err != nil {
+		_ = tcpLn4.Close()
+		log.Fatalf("udp4 listen %s: %v", addr4, err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := srv.ServeTCP(ctx, tcpLn4); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Printf("tcp4 server error: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := srv.ServeUDP(ctx, udpPC4); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Printf("udp4 server error: %v", err)
+		}
+	}()
+
+	addrLo6 := fmt.Sprintf("[::1]:%d", port)
+	var tcpLnLo6 net.Listener
+	var udpPCLo6 net.PacketConn
+	if l6, err := net.Listen("tcp6", addrLo6); err == nil {
+		tcpLnLo6 = l6
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := srv.ServeTCP(ctx, l6); err != nil && !errors.Is(err, net.ErrClosed) {
+				logger.Printf("tcp6 loopback error: %v", err)
+			}
+		}()
+	}
+	if u6, err := net.ListenPacket("udp6", addrLo6); err == nil {
+		udpPCLo6 = u6
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := srv.ServeUDP(ctx, u6); err != nil && !errors.Is(err, net.ErrClosed) {
+				logger.Printf("udp6 loopback error: %v", err)
+			}
+		}()
+	}
+
+	activeV6 := make(map[string]*hubBoundV6)
+	closeV6 := func(e *hubBoundV6) {
+		if e == nil {
+			return
+		}
+		if e.tcpLn != nil {
+			_ = e.tcpLn.Close()
+		}
+		if e.udpConn != nil {
+			_ = e.udpConn.Close()
+		}
+	}
+	syncV6 := func() {
+		desired := make(map[string]netbind.PhysicalIPv6Binding)
+		for _, b := range netbind.ListPhysicalPublicIPv6Bindings() {
+			desired[b.IP.String()] = b
+		}
+		for key, cur := range activeV6 {
+			d, ok := desired[key]
+			if !ok || cur.ifIndex != d.IfIndex {
+				closeV6(cur)
+				delete(activeV6, key)
+			}
+		}
+		for key, b := range desired {
+			if _, exists := activeV6[key]; exists {
+				continue
+			}
+			ln, err := netbind.ListenPhysicalIPv6TCP(ctx, b.IP, port, b.IfIndex)
+			if err != nil {
+				logger.Printf("physical IPv6 TCP bind [%s]:%d (if=%d %s) failed: %v", key, port, b.IfIndex, b.Name, err)
+				continue
+			}
+			entry := &hubBoundV6{tcpLn: ln, ifIndex: b.IfIndex}
+			if uc, uerr := netbind.ListenPhysicalIPv6UDP(ctx, b.IP, port, b.IfIndex); uerr == nil {
+				entry.udpConn = uc
+				wg.Add(1)
+				go func(c *net.UDPConn, k string) {
+					defer wg.Done()
+					if err := srv.ServeUDP(ctx, c); err != nil && !errors.Is(err, net.ErrClosed) {
+						logger.Printf("physical IPv6 udp [%s] error: %v", k, err)
+					}
+				}(uc, key)
+			}
+			activeV6[key] = entry
+			wg.Add(1)
+			go func(l net.Listener, k string) {
+				defer wg.Done()
+				if err := srv.ServeTCP(ctx, l); err != nil && !errors.Is(err, net.ErrClosed) {
+					logger.Printf("physical IPv6 tcp [%s] error: %v", k, err)
+				}
+			}(ln, key)
+			logger.Printf("physical IPv6 bypass-TUN listener active on [%s]:%d (if=%d %s)", key, port, b.IfIndex, b.Name)
+		}
+	}
+
+	syncV6()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Printf("shutting down...")
+			_ = tcpLn4.Close()
+			_ = udpPC4.Close()
+			if tcpLnLo6 != nil {
+				_ = tcpLnLo6.Close()
+			}
+			if udpPCLo6 != nil {
+				_ = udpPCLo6.Close()
+			}
+			for k, e := range activeV6 {
+				closeV6(e)
+				delete(activeV6, k)
+			}
+			wg.Wait()
+			return
+		case <-ticker.C:
+			syncV6()
+		}
+	}
 }

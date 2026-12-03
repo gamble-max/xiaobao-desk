@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -51,6 +52,7 @@ import com.xiaobao.desk.core.normalizeTouchMode
 import com.xiaobao.desk.core.resolutionTierDimensions
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -119,7 +121,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private var downNormX = 0.5f
     private var downNormY = 0.5f
     private var movedBeyondSlop = false
-    private var leftDragActive = false
     private var longPressFired = false
     private var multiTouchActive = false
     private var twoFingerMoved = false
@@ -127,9 +128,22 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private var lastTwoFingerY = 0f
     private var scrollOriginNormX = 0.5f
     private var scrollOriginNormY = 0.5f
+    private var scrollRemX = 0f
+    private var scrollRemY = 0f
+    private var scrollVelX = 0f
+    private var scrollVelY = 0f
+    private var lastScrollMoveTimeMs = 0L
+    private var flingVelX = 0f
+    private var flingVelY = 0f
+    private var flingWithCoords = false
+    private var flingActive = false
     private var vMouseLeftHeld = false
     private var activeTouchPointerId = 0
     private var lastTapUpTimeMs = 0L
+    private var lastTapNormX = 0.5f
+    private var lastTapNormY = 0.5f
+    private var unifiedNativeTouchActive = false
+    private var unifiedMouseDragActive = false
     private var doubleTapDragActive = false
     private var extMouseBtnMask = 0
 
@@ -149,18 +163,42 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
+    private val scrollFlingRunnable = object : Runnable {
+        override fun run() {
+            if (!isAdded || !flingActive) return
+            flingVelX *= 0.82f
+            flingVelY *= 0.82f
+            if (abs(flingVelX) < 2.0f && abs(flingVelY) < 2.0f) {
+                flingActive = false
+                flingVelX = 0f
+                flingVelY = 0f
+                return
+            }
+            val dx = flingVelX.roundToInt()
+            val dy = flingVelY.roundToInt()
+            if (dx != 0 || dy != 0) {
+                if (flingWithCoords) {
+                    conn.sendMouseWheel(dx, dy, scrollOriginNormX, scrollOriginNormY)
+                } else {
+                    conn.sendMouseWheel(dx, dy)
+                }
+            }
+            mainHandler.postDelayed(this, 16L)
+        }
+    }
+
+    private fun stopScrollInertia() {
+        flingActive = false
+        flingVelX = 0f
+        flingVelY = 0f
+        mainHandler.removeCallbacks(scrollFlingRunnable)
+    }
+
     private val longPressRunnable = Runnable {
         if (!multiTouchActive && !movedBeyondSlop) {
             longPressFired = true
             surfaceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            when (touchMode) {
-                "trackpad" -> clickAtCurrentCursor("right")
-                "mouse_map" -> conn.sendMouseClick(downNormX, downNormY, "right")
-                else -> {
-                    conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", downNormX, downNormY)))
-                    conn.sendMouseClick(downNormX, downNormY, "right")
-                }
-            }
+            conn.sendMouseClick(downNormX, downNormY, "right")
         }
     }
 
@@ -284,11 +322,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
 
         btnToggleInputMode.setOnClickListener {
-            val nextMode = when (touchMode) {
-                "mouse_map" -> "native_touch"
-                "native_touch" -> "trackpad"
-                else -> "mouse_map"
-            }
+            val nextMode = if (touchMode == "trackpad") "native_touch" else "trackpad"
             setTouchMode(nextMode)
             schedulePillAutoHide()
         }
@@ -357,11 +391,9 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         syncClientCursorMode()
         if (::cgQuickTouchMode.isInitialized) {
             suppressQuickChipCallbacks = true
-            when (normalized) {
-                "native_touch" -> cgQuickTouchMode.check(R.id.chipQuickModeNativeTouch)
-                "trackpad" -> cgQuickTouchMode.check(R.id.chipQuickModeTrackpad)
-                else -> cgQuickTouchMode.check(R.id.chipQuickModeMouseMap)
-            }
+            cgQuickTouchMode.check(
+                if (normalized == "trackpad") R.id.chipQuickModeTrackpad else R.id.chipQuickModeNativeTouch
+            )
             suppressQuickChipCallbacks = false
         }
     }
@@ -391,11 +423,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     }
 
     private fun applyTouchModeUi() {
-        btnToggleInputMode.text = when (touchMode) {
-            "native_touch" -> "原生触屏"
-            "trackpad" -> "虚拟触控板"
-            else -> "触屏鼠控"
-        }
+        btnToggleInputMode.text = if (touchMode == "trackpad") "精准鼠标" else "触控模式"
         virtualCursorView.visibility = View.GONE
         llVirtualMouseBar.visibility = if (isVirtualMouseMode) View.VISIBLE else View.GONE
     }
@@ -669,21 +697,19 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
 
         suppressQuickChipCallbacks = true
-        when (touchMode) {
-            "native_touch" -> cgQuickTouchMode.check(R.id.chipQuickModeNativeTouch)
-            "trackpad" -> cgQuickTouchMode.check(R.id.chipQuickModeTrackpad)
-            else -> cgQuickTouchMode.check(R.id.chipQuickModeMouseMap)
-        }
+        cgQuickTouchMode.check(
+            if (touchMode == "trackpad") R.id.chipQuickModeTrackpad else R.id.chipQuickModeNativeTouch
+        )
         checkQuickResolutionChip(currentResolution)
         checkQuickFpsChip(currentFps)
         suppressQuickChipCallbacks = false
 
         cgQuickTouchMode.setOnCheckedStateChangeListener { _, _ ->
             if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
-            val mode = when (cgQuickTouchMode.checkedChipId) {
-                R.id.chipQuickModeNativeTouch -> "native_touch"
-                R.id.chipQuickModeTrackpad -> "trackpad"
-                else -> "mouse_map"
+            val mode = if (cgQuickTouchMode.checkedChipId == R.id.chipQuickModeTrackpad) {
+                "trackpad"
+            } else {
+                "native_touch"
             }
             setTouchMode(mode)
         }
@@ -1111,81 +1137,191 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
 
         if (touchMode == "trackpad") {
-            return handleVirtualMouseTouch(event, w, h)
+            return handleVirtualMouseTouch(event, w, h, nx, ny)
         }
-        if (touchMode == "mouse_map") {
-            return handleMouseMapTouch(event, w, h, nx, ny)
+        return handleUnifiedTouch(event, w, h, nx, ny)
+    }
+
+    private fun resetTwoFingerScroll(avgX: Float, avgY: Float, w: Float, h: Float) {
+        stopScrollInertia()
+        lastTwoFingerX = avgX
+        lastTwoFingerY = avgY
+        scrollOriginNormX = (avgX / w).coerceIn(0f, 1f)
+        scrollOriginNormY = (avgY / h).coerceIn(0f, 1f)
+        scrollRemX = 0f
+        scrollRemY = 0f
+        scrollVelX = 0f
+        scrollVelY = 0f
+        lastScrollMoveTimeMs = SystemClock.uptimeMillis()
+    }
+
+    private fun handleTwoFingerScrollMove(avgX: Float, avgY: Float, sendWithOrigin: Boolean) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val dxPx = avgX - lastTwoFingerX
+        val dyPx = avgY - lastTwoFingerY
+        if (dxPx == 0f && dyPx == 0f) return
+
+        val dxDp = dxPx / density
+        val dyDp = dyPx / density
+        val now = SystemClock.uptimeMillis()
+        val dtSec = ((now - lastScrollMoveTimeMs).coerceIn(4L, 120L)) / 1000f
+
+        val instVx = dxDp / dtSec
+        val instVy = dyDp / dtSec
+        scrollVelX = scrollVelX * 0.6f + instVx * 0.4f
+        scrollVelY = scrollVelY * 0.6f + instVy * 0.4f
+
+        val speedDp = hypot(scrollVelX, scrollVelY)
+        val gain = when {
+            speedDp <= 180f -> 0.78f
+            speedDp >= 750f -> 1.60f
+            else -> 0.78f + (speedDp - 180f) / (750f - 180f) * (1.45f - 0.78f)
         }
 
-        // Direct Touch Mode: Windows native touch injection (hides Windows cursor while touching)
+        scrollRemX += dxDp * gain * 0.85f
+        scrollRemY += dyDp * gain
+
+        val emitDx = if (abs(scrollRemX) >= 4f) scrollRemX.roundToInt() else 0
+        val emitDy = if (abs(scrollRemY) >= 4f) scrollRemY.roundToInt() else 0
+        if (emitDx != 0) scrollRemX -= emitDx
+        if (emitDy != 0) scrollRemY -= emitDy
+
+        if (emitDx != 0 || emitDy != 0) {
+            if (sendWithOrigin) {
+                conn.sendMouseWheel(emitDx, emitDy, scrollOriginNormX, scrollOriginNormY)
+            } else {
+                conn.sendMouseWheel(emitDx, emitDy)
+            }
+        }
+        lastTwoFingerX = avgX
+        lastTwoFingerY = avgY
+        lastScrollMoveTimeMs = now
+    }
+
+    private fun maybeStartScrollInertia(sendWithOrigin: Boolean) {
+        val ageMs = SystemClock.uptimeMillis() - lastScrollMoveTimeMs
+        if (ageMs >= 70L) return
+        val speedDp = hypot(scrollVelX, scrollVelY)
+        if (speedDp <= 340f) return
+
+        flingVelX = (scrollVelX * 0.016f * 0.65f).coerceIn(-38f, 38f)
+        flingVelY = (scrollVelY * 0.016f * 0.78f).coerceIn(-46f, 46f)
+        if (abs(flingVelX) >= 2.0f || abs(flingVelY) >= 2.0f) {
+            flingWithCoords = sendWithOrigin
+            flingActive = true
+            mainHandler.removeCallbacks(scrollFlingRunnable)
+            mainHandler.postDelayed(scrollFlingRunnable, 16L)
+        }
+    }
+
+    private fun handleUnifiedTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
                 virtualCursorView.visibility = View.GONE
                 multiTouchActive = false
                 twoFingerMoved = false
                 movedBeyondSlop = false
                 longPressFired = false
+                unifiedNativeTouchActive = false
+                unifiedMouseDragActive = false
                 downTouchX = event.x
                 downTouchY = event.y
                 downNormX = nx
                 downNormY = ny
                 activeTouchPointerId = event.getPointerId(0)
-                conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "down", nx, ny)))
-                mainHandler.postDelayed(longPressRunnable, 420L)
+                val now = System.currentTimeMillis()
+                if (now - lastTapUpTimeMs < 280L && hypot(nx - lastTapNormX, ny - lastTapNormY) < 0.08f) {
+                    unifiedMouseDragActive = true
+                    conn.sendMouseButton("left", true, nx, ny)
+                } else {
+                    mainHandler.postDelayed(longPressRunnable, 420L)
+                }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (!multiTouchActive && !longPressFired) {
-                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "cancel", nx, ny)))
+                if (unifiedMouseDragActive) {
+                    conn.sendMouseButton("left", false, nx, ny)
+                    unifiedMouseDragActive = false
+                }
+                if (unifiedNativeTouchActive) {
+                    conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", nx, ny)))
+                    unifiedNativeTouchActive = false
                 }
                 multiTouchActive = true
                 twoFingerMoved = false
                 if (event.pointerCount >= 2) {
-                    lastTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
-                    lastTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
-                    scrollOriginNormX = (lastTwoFingerX / w).coerceIn(0f, 1f)
-                    scrollOriginNormY = (lastTwoFingerY / h).coerceIn(0f, 1f)
+                    val avgX = (event.getX(0) + event.getX(1)) / 2f
+                    val avgY = (event.getY(0) + event.getY(1)) / 2f
+                    resetTwoFingerScroll(avgX, avgY, w, h)
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (event.pointerCount >= 2) {
                     val avgX = (event.getX(0) + event.getX(1)) / 2f
                     val avgY = (event.getY(0) + event.getY(1)) / 2f
-                    if (hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > 6f) {
+                    if (!twoFingerMoved && hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > touchSlop * 0.6f) {
                         twoFingerMoved = true
                     }
-                    val dx = ((avgX - lastTwoFingerX) * 2.2f).roundToInt()
-                    val dy = ((avgY - lastTwoFingerY) * 2.8f).roundToInt()
-                    if (dx != 0 || dy != 0) {
-                        conn.sendMouseWheel(dx, dy, scrollOriginNormX, scrollOriginNormY)
-                        lastTwoFingerX = avgX
-                        lastTwoFingerY = avgY
-                    }
+                    handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = true)
                 } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
-                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
-                        movedBeyondSlop = true
-                        mainHandler.removeCallbacks(longPressRunnable)
+                    if (unifiedMouseDragActive) {
+                        if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                            movedBeyondSlop = true
+                        }
+                        cursorX = nx
+                        cursorY = ny
+                        conn.sendMouseMove(nx, ny)
+                    } else {
+                        if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                            movedBeyondSlop = true
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            unifiedNativeTouchActive = true
+                            conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "down", downNormX, downNormY)))
+                            conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "move", nx, ny)))
+                        } else if (unifiedNativeTouchActive) {
+                            conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "move", nx, ny)))
+                        }
                     }
-                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "move", nx, ny)))
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && multiTouchActive && !twoFingerMoved) {
-                    conn.sendMouseClick(scrollOriginNormX, scrollOriginNormY, "right")
+                if (event.pointerCount == 2 && multiTouchActive) {
+                    if (!twoFingerMoved) {
+                        conn.sendMouseClick(scrollOriginNormX, scrollOriginNormY, "right")
+                    } else {
+                        maybeStartScrollInertia(sendWithOrigin = true)
+                    }
                 }
             }
             MotionEvent.ACTION_UP -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (!multiTouchActive && !longPressFired) {
-                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "up", nx, ny)))
+                if (unifiedMouseDragActive) {
+                    conn.sendMouseButton("left", false, nx, ny)
+                    unifiedMouseDragActive = false
+                    lastTapUpTimeMs = 0L
+                } else if (unifiedNativeTouchActive) {
+                    conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "up", nx, ny)))
+                    unifiedNativeTouchActive = false
+                } else if (!multiTouchActive && !longPressFired && !movedBeyondSlop) {
+                    conn.sendMouseClick(nx, ny, "left")
+                    lastTapUpTimeMs = System.currentTimeMillis()
+                    lastTapNormX = nx
+                    lastTapNormY = ny
                 }
                 multiTouchActive = false
             }
             MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (!multiTouchActive && !longPressFired) {
-                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "cancel", nx, ny)))
+                if (unifiedMouseDragActive) {
+                    conn.sendMouseButton("left", false, nx, ny)
+                    unifiedMouseDragActive = false
+                }
+                if (unifiedNativeTouchActive) {
+                    conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", nx, ny)))
+                    unifiedNativeTouchActive = false
                 }
                 multiTouchActive = false
             }
@@ -1193,160 +1329,88 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         return true
     }
 
-    private fun handleMouseMapTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
+    private fun handleVirtualMouseTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                mainHandler.removeCallbacks(longPressRunnable)
-                multiTouchActive = false
-                twoFingerMoved = false
-                movedBeyondSlop = false
-                longPressFired = false
-                leftDragActive = false
-                downTouchX = event.x
-                downTouchY = event.y
-                downNormX = nx
-                downNormY = ny
-                mainHandler.postDelayed(longPressRunnable, 420L)
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                mainHandler.removeCallbacks(longPressRunnable)
-                if (leftDragActive) {
-                    conn.sendMouseButton("left", false, nx, ny)
-                    leftDragActive = false
-                }
-                multiTouchActive = true
-                twoFingerMoved = false
-                if (event.pointerCount >= 2) {
-                    lastTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
-                    lastTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
-                    scrollOriginNormX = (lastTwoFingerX / w).coerceIn(0f, 1f)
-                    scrollOriginNormY = (lastTwoFingerY / h).coerceIn(0f, 1f)
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2) {
-                    val avgX = (event.getX(0) + event.getX(1)) / 2f
-                    val avgY = (event.getY(0) + event.getY(1)) / 2f
-                    if (hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > 6f) {
-                        twoFingerMoved = true
-                    }
-                    val dx = ((avgX - lastTwoFingerX) * 2.2f).roundToInt()
-                    val dy = ((avgY - lastTwoFingerY) * 2.8f).roundToInt()
-                    if (dx != 0 || dy != 0) {
-                        conn.sendMouseWheel(dx, dy, scrollOriginNormX, scrollOriginNormY)
-                        lastTwoFingerX = avgX
-                        lastTwoFingerY = avgY
-                    }
-                } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
-                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
-                        movedBeyondSlop = true
-                        mainHandler.removeCallbacks(longPressRunnable)
-                        leftDragActive = true
-                        conn.sendMouseButton("left", true, downNormX, downNormY)
-                    }
-                    if (leftDragActive) {
-                        cursorX = nx
-                        cursorY = ny
-                        conn.sendMouseMove(nx, ny)
-                    }
-                }
-            }
-            MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && multiTouchActive && !twoFingerMoved) {
-                    conn.sendMouseClick(scrollOriginNormX, scrollOriginNormY, "right")
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                mainHandler.removeCallbacks(longPressRunnable)
-                if (leftDragActive) {
-                    conn.sendMouseButton("left", false, nx, ny)
-                    leftDragActive = false
-                } else if (event.actionMasked == MotionEvent.ACTION_UP &&
-                    !multiTouchActive && !longPressFired && !movedBeyondSlop
-                ) {
-                    conn.sendMouseClick(nx, ny, "left")
-                }
-                multiTouchActive = false
-            }
-        }
-        return true
-    }
-
-    private fun handleVirtualMouseTouch(event: MotionEvent, w: Float, h: Float): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
+                stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
                 lastTouchX = event.x
                 lastTouchY = event.y
                 downTouchX = event.x
                 downTouchY = event.y
+                downNormX = nx
+                downNormY = ny
                 movedBeyondSlop = false
                 longPressFired = false
                 multiTouchActive = false
                 twoFingerMoved = false
+                cursorX = nx
+                cursorY = ny
+                conn.sendMouseMove(nx, ny)
                 val now = System.currentTimeMillis()
-                if (now - lastTapUpTimeMs < 260L) {
+                if (!vMouseLeftHeld && now - lastTapUpTimeMs < 280L && hypot(nx - lastTapNormX, ny - lastTapNormY) < 0.08f) {
                     doubleTapDragActive = true
-                    conn.sendMouseButton("left", true)
+                    conn.sendMouseButton("left", true, nx, ny)
                 } else {
                     doubleTapDragActive = false
-                    mainHandler.postDelayed(longPressRunnable, 420L)
+                    if (!vMouseLeftHeld) {
+                        mainHandler.postDelayed(longPressRunnable, 420L)
+                    }
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
                 multiTouchActive = true
                 twoFingerMoved = false
                 if (event.pointerCount >= 2) {
-                    lastTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
-                    lastTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
-                    scrollOriginNormX = (lastTwoFingerX / w).coerceIn(0f, 1f)
-                    scrollOriginNormY = (lastTwoFingerY / h).coerceIn(0f, 1f)
+                    val avgX = (event.getX(0) + event.getX(1)) / 2f
+                    val avgY = (event.getY(0) + event.getY(1)) / 2f
+                    resetTwoFingerScroll(avgX, avgY, w, h)
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (event.pointerCount >= 2) {
                     val avgX = (event.getX(0) + event.getX(1)) / 2f
                     val avgY = (event.getY(0) + event.getY(1)) / 2f
-                    if (hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > 6f) {
+                    if (!twoFingerMoved && hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > touchSlop * 0.6f) {
                         twoFingerMoved = true
                     }
-                    val dx = ((avgX - lastTwoFingerX) * 2.2f).roundToInt()
-                    val dy = ((avgY - lastTwoFingerY) * 2.8f).roundToInt()
-                    if (dx != 0 || dy != 0) {
-                        conn.sendMouseWheel(dx, dy)
-                        lastTwoFingerX = avgX
-                        lastTwoFingerY = avgY
-                    }
+                    handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = false)
                 } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
-                    if (hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
                         movedBeyondSlop = true
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    val sens = settings.mouseSensitivity.coerceIn(0.5f, 3.0f)
-                    val rawDx = (event.x - lastTouchX) * 1.4f * sens
-                    val rawDy = (event.y - lastTouchY) * 1.4f * sens
-                    sendRelativeMouseDelta(rawDx, rawDy)
+                    cursorX = nx
+                    cursorY = ny
+                    conn.sendMouseMove(nx, ny)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && multiTouchActive && !twoFingerMoved) {
-                    clickAtCurrentCursor("right")
+                if (event.pointerCount == 2 && multiTouchActive) {
+                    if (!twoFingerMoved) {
+                        clickAtCurrentCursor("right")
+                    } else {
+                        maybeStartScrollInertia(sendWithOrigin = false)
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
                 if (doubleTapDragActive) {
-                    conn.sendMouseButton("left", false)
+                    conn.sendMouseButton("left", false, nx, ny)
                     doubleTapDragActive = false
                     lastTapUpTimeMs = 0L
                 } else if (event.actionMasked == MotionEvent.ACTION_UP &&
-                    !multiTouchActive && !longPressFired && !movedBeyondSlop
+                    !vMouseLeftHeld && !multiTouchActive && !longPressFired && !movedBeyondSlop
                 ) {
-                    clickAtCurrentCursor("left")
+                    conn.sendMouseClick(nx, ny, "left")
                     lastTapUpTimeMs = System.currentTimeMillis()
+                    lastTapNormX = nx
+                    lastTapNormY = ny
                 }
                 multiTouchActive = false
             }
@@ -1583,6 +1647,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     }
 
     override fun onDestroyView() {
+        stopScrollInertia()
         mainHandler.removeCallbacks(autoHidePillRunnable)
         mainHandler.removeCallbacks(longPressRunnable)
         mainHandler.removeCallbacks(hideUnlockBannerRunnable)
