@@ -91,7 +91,7 @@ namespace XiaobaoDeskSetup
 
         public SetupForm()
         {
-            Text = "XiaobaoDesk v2.0.0 一键安装程序";
+            Text = "XiaobaoDesk v2.0.1 一键安装程序";
             Size = new Size(520, 320);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;

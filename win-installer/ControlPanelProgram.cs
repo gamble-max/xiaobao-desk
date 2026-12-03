@@ -383,7 +383,7 @@ namespace XiaobaoDeskApp
             _hostLogPath = Path.Combine(_cfgDir, "host.log");
             _hubLogPath = Path.Combine(_cfgDir, "hub.log");
 
-            Text = "XiaobaoDesk 电脑端控制台 v2.0.0";
+            Text = "XiaobaoDesk 电脑端控制台 v2.0.1";
             ClientSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -414,6 +414,7 @@ namespace XiaobaoDeskApp
             };
             menu.Items.Add(_miTrayTerminal);
             menu.Items.Add("恢复单主屏", null, (s, e) => ForceSinglePrimaryScreenIfVirtual(true));
+            menu.Items.Add("导出诊断日志到桌面", null, (s, e) => ExportDiagnosticLog());
             menu.Items.Add("重启后台服务", null, (s, e) => RestartServices());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("彻底退出 XiaobaoDesk", null, (s, e) => ExitCompletely());
@@ -445,7 +446,7 @@ namespace XiaobaoDeskApp
 
             var lblHeader = new Label
             {
-                Text = "XiaobaoDesk v2.0.0 零配置远程桌面与无线副屏控制台",
+                Text = "XiaobaoDesk v2.0.1 零配置远程桌面与无线副屏控制台",
                 Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
                 Location = new Point(18, 12),
@@ -755,8 +756,8 @@ namespace XiaobaoDeskApp
             btnRestart.Click += (s, e) => RestartServices();
             _pnlBottom.Controls.Add(btnRestart);
 
-            var btnLogs = new Button { Text = "查看运行日志", Location = new Point(384, 30), Size = new Size(130, 34) };
-            btnLogs.Click += (s, e) => OpenLogs();
+            var btnLogs = new Button { Text = "导出诊断日志", Location = new Point(384, 30), Size = new Size(130, 34) };
+            btnLogs.Click += (s, e) => ExportDiagnosticLog();
             _pnlBottom.Controls.Add(btnLogs);
 
             var btnExit = new Button { Text = "彻底退出", Location = new Point(534, 30), Size = new Size(130, 34) };
@@ -1428,14 +1429,120 @@ namespace XiaobaoDeskApp
 
         private void OpenLogs()
         {
-            if (File.Exists(_hostLogPath))
+            ExportDiagnosticLog();
+        }
+
+        private void ExportDiagnosticLog()
+        {
+            try
             {
-                Process.Start(new ProcessStartInfo(_hostLogPath) { UseShellExecute = true });
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string outFile = Path.Combine(desktop, string.Format("XiaobaoDesk-PC-log-{0}.txt", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
+                var sb = new StringBuilder();
+                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.1) =====");
+                sb.AppendLine("GeneratedAt: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("OSVersion: " + Environment.OSVersion.VersionString);
+                sb.AppendLine("AppDir: " + _appDir);
+                sb.AppendLine("Mode: " + _mode + " | AllowRemote: " + _allowRemoteControl + " | AllowTerminal: " + _enableTerminal);
+                sb.AppendLine();
+
+                sb.AppendLine("--- Network Interfaces ---");
+                try
+                {
+                    foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                        var ips = new List<string>();
+                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (!IPAddress.IsLoopback(ua.Address) && !ua.Address.IsIPv6LinkLocal)
+                            {
+                                ips.Add(ua.Address.ToString());
+                            }
+                        }
+                        sb.AppendLine(string.Format("  {0} (TUN={1}): {2}", ni.Name, IsTunAdapter(ni), string.Join(", ", ips.ToArray())));
+                    }
+                }
+                catch (Exception ex) { sb.AppendLine("  Error: " + ex.Message); }
+                sb.AppendLine();
+
+                sb.AppendLine("--- Redacted Host & UI Config ---");
+                AppendRedactedJson(sb, _hostCfgPath, new[] { "host_password", "hub_auth_secret", "totp_secret" });
+                AppendRedactedJson(sb, _uiCfgPath, new[] { "remote_hub_secret" });
+                sb.AppendLine();
+
+                sb.AppendLine("--- Listening Ports (21116 / 21118) ---");
+                try
+                {
+                    string netstat = RunProcessCapture("cmd.exe", "/c netstat -ano | findstr /R \":21116 :21118\"");
+                    sb.AppendLine(string.IsNullOrWhiteSpace(netstat) ? "  (none)" : netstat.TrimEnd());
+                }
+                catch { }
+                sb.AppendLine();
+
+                AppendLogTail(sb, "host.log", _hostLogPath, 400);
+                AppendLogTail(sb, "hub.log", _hubLogPath, 300);
+
+                File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(false));
+                try
+                {
+                    Process.Start("explorer.exe", string.Format("/select,\"{0}\"", outFile));
+                }
+                catch { }
+                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-            else
+            catch (Exception ex)
             {
-                Process.Start(new ProcessStartInfo(_cfgDir) { UseShellExecute = true });
+                MessageBox.Show("导出日志失败：" + ex.Message, "XiaobaoDesk", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private void AppendRedactedJson(StringBuilder sb, string path, string[] secretKeys)
+        {
+            sb.AppendLine("[" + Path.GetFileName(path) + "]");
+            if (!File.Exists(path))
+            {
+                sb.AppendLine("  (missing)");
+                return;
+            }
+            try
+            {
+                var d = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                if (d != null)
+                {
+                    foreach (var k in secretKeys)
+                    {
+                        if (d.ContainsKey(k) && !string.IsNullOrEmpty(Convert.ToString(d[k])))
+                        {
+                            d[k] = "***REDACTED***";
+                        }
+                    }
+                    sb.AppendLine("  " + _json.Serialize(d));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("  (parse error: " + ex.Message + ")"); }
+        }
+
+        private static void AppendLogTail(StringBuilder sb, string label, string path, int maxLines)
+        {
+            sb.AppendLine("--- " + label + " (tail " + maxLines + ") ---");
+            if (!File.Exists(path))
+            {
+                sb.AppendLine("(missing)");
+                sb.AppendLine();
+                return;
+            }
+            try
+            {
+                var lines = File.ReadAllLines(path, Encoding.UTF8);
+                int start = Math.Max(0, lines.Length - maxLines);
+                for (int i = start; i < lines.Length; i++)
+                {
+                    sb.AppendLine(lines[i]);
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("(read error: " + ex.Message + ")"); }
+            sb.AppendLine();
         }
 
         private void ShowMainWindow()

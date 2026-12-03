@@ -87,6 +87,11 @@ data class HostDisplayState(
 class XbConnectionManager(context: Context) {
     private val tag = "XbConnectionManager"
     private val appContext = context.applicationContext
+
+    init {
+        DiagnosticLog.init(appContext)
+    }
+
     private val prefs = appContext.getSharedPreferences("xiaobao_desk_core", Context.MODE_PRIVATE)
     private val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -194,16 +199,25 @@ class XbConnectionManager(context: Context) {
         lastFrameRxElapsedMs = 0L
         registerNetworkCallback()
 
+        DiagnosticLog.i(
+            tag,
+            "connect() start hub=${config.hubHost.ifBlank { "(none)" }}:${config.hubPort} " +
+                "direct=${config.directHostOverride.ifBlank { "(none)" }}:${config.directPort} " +
+                "hostId=${config.hostId} allowRelay=${config.allowRelay} " +
+                "enc=${config.width}x${config.height}@${config.fps} codec=${config.codec} " +
+                "hubFpLen=${config.hubCertSha256.length} hostFpLen=${config.hostCertSha256.length} pwdSet=${config.password.isNotEmpty()}"
+        )
+
         connectJob = scope.launch {
             var attempt = 0
             while (!manualDisconnect && isActive) {
                 try {
                     establishSession(config)
-                    // Normal return from reader (e.g. EOF or network handoff)
+                    DiagnosticLog.i(tag, "establishSession returned cleanly (attempt=$attempt)")
                     if (manualDisconnect) break
                 } catch (e: Exception) {
                     if (manualDisconnect) break
-                    Log.w(tag, "Session ended/failed (attempt=$attempt): ${e.message}")
+                    DiagnosticLog.w(tag, "Session ended/failed (attempt=$attempt)", e)
                     _lastError.value = e.message ?: "Connection failed"
                 } finally {
                     closeActiveSocket()
@@ -212,6 +226,7 @@ class XbConnectionManager(context: Context) {
                 if (manualDisconnect || !isActive) break
                 attempt++
                 if (attempt > 12) {
+                    DiagnosticLog.e(tag, "Max reconnect attempts reached (attempt=$attempt), giving up")
                     _connectionPath.value = ConnectionPath.NONE
                     _connectionState.value = ConnectionState.ERROR
                     break
@@ -224,6 +239,7 @@ class XbConnectionManager(context: Context) {
                     3 -> 1000L
                     else -> minOf(3000L, 1000L + (attempt - 3) * 400L)
                 }
+                DiagnosticLog.i(tag, "Scheduling reconnect attempt=$attempt after ${backoffMs}ms")
                 delay(backoffMs)
             }
         }
@@ -464,6 +480,7 @@ class XbConnectionManager(context: Context) {
 
     private fun establishSession(config: ConnectionConfig) {
         val directCandidates = expandDirectCandidates(config.directHostOverride, config.directPort)
+        DiagnosticLog.i(tag, "establishSession directCandidates=${directCandidates.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }}")
 
         // 1. Serverless Direct Mode (LAN / IPv6 / DDNS / Tailscale / ZeroTier) when Hub is blank
         if (config.hubHost.isBlank()) {
@@ -474,9 +491,11 @@ class XbConnectionManager(context: Context) {
             val directResult = raceDirectEndpoints(directCandidates, config, config.hostCertSha256)
             if (directResult != null) {
                 val (sock, inp, out, path) = directResult
+                DiagnosticLog.i(tag, "Serverless direct winner path=$path remote=${sock.remoteSocketAddress}")
                 attachAndRunReader(sock, inp, out, path, config)
                 return
             }
+            DiagnosticLog.w(tag, "Serverless direct failed for all ${directCandidates.size} candidate(s)")
             throw IllegalStateException("直连失败，请确认电脑端已启动且防火墙放行 TCP 21118 及证书指纹/密码正确")
         }
 
@@ -490,16 +509,22 @@ class XbConnectionManager(context: Context) {
         var resolvedHostCertSha = config.hostCertSha256
         val physNet = findBestPhysicalNetwork()
         val punchSetup = discoverClientPunchSetup(physNet, config.hubHost, config.hubPort)
+        DiagnosticLog.i(
+            tag,
+            "Hub mode physNet=${physNet?.networkHandle ?: "none"} localPunchEps=${punchSetup.endpoints.joinToString().ifEmpty { "(none)" }}"
+        )
 
         try {
             hubSocket = openPinnedTlsSocket(config.hubHost, config.hubPort, config.hubCertSha256, 5000)
             hubSocket.soTimeout = 10000
             hubIn = DataInputStream(BufferedInputStream(hubSocket.inputStream, 64 * 1024))
             hubOut = BufferedOutputStream(hubSocket.outputStream, 64 * 1024)
+            DiagnosticLog.i(tag, "Hub TLS connected to ${hubSocket.remoteSocketAddress}")
 
             _connectionState.value = ConnectionState.AUTHENTICATING
             val hubAuthSecret = config.hubSecret.ifEmpty { config.password }
             performAuthHandshake(hubIn, hubOut, hubAuthSecret, config.totpCode)
+            DiagnosticLog.i(tag, "Hub auth_ok")
 
             val queryPayload = JSONObject().apply {
                 put("type", "peer_query")
@@ -548,15 +573,20 @@ class XbConnectionManager(context: Context) {
                                 punchTargets.add(ep)
                             }
                         }
+                        DiagnosticLog.i(
+                            tag,
+                            "peer_endpoints found=${obj.optBoolean("found", false)} hostId=$resolvedHostId eps=${arr.length()} obsTcp=$obsTcp obsUdp=$obsUdp"
+                        )
                     }
                     "punch_answer" -> {
                         gotPunchAnswer = true
-                        if (obj.optBoolean("found", false)) {
+                        val found = obj.optBoolean("found", false)
+                        val arr = obj.optJSONArray("endpoints") ?: JSONArray()
+                        if (found) {
                             val hid = obj.optString("host_id", "")
                             if (hid.isNotEmpty()) resolvedHostId = hid
                             val sha = obj.optString("cert_sha256", "")
                             if (sha.isNotEmpty()) resolvedHostCertSha = sha
-                            val arr = obj.optJSONArray("endpoints") ?: JSONArray()
                             for (i in 0 until arr.length()) {
                                 parseHostPort(arr.optString(i), config.directPort)?.let { ep ->
                                     punchTargets.add(ep)
@@ -564,16 +594,22 @@ class XbConnectionManager(context: Context) {
                                 }
                             }
                         }
+                        DiagnosticLog.i(tag, "punch_answer found=$found punchEps=${arr.length()}")
                     }
                 }
             }
+            if (!gotPeerEndpoints || !gotPunchAnswer) {
+                DiagnosticLog.w(tag, "Hub signaling timeout: gotPeerEndpoints=$gotPeerEndpoints gotPunchAnswer=$gotPunchAnswer")
+            }
         } catch (hubErr: Exception) {
             punchSetup.close()
+            DiagnosticLog.w(tag, "Hub signaling failed", hubErr)
             if (directCandidates.isNotEmpty()) {
                 _connectionState.value = ConnectionState.AUTHENTICATING
                 val directResult = raceDirectEndpoints(directCandidates, config, config.hostCertSha256)
                 if (directResult != null) {
                     val (sock, inp, out, path) = directResult
+                    DiagnosticLog.i(tag, "Fallback direct winner after hub err: path=$path remote=${sock.remoteSocketAddress}")
                     attachAndRunReader(sock, inp, out, path, config)
                     return
                 }
@@ -582,10 +618,17 @@ class XbConnectionManager(context: Context) {
         }
 
         // Race direct P2P endpoints + bidirectional simultaneous TCPv6 hole punching + passive reverse accept
+        val distinctCandidates = candidates.distinct()
+        val distinctPunch = punchTargets.distinct()
+        DiagnosticLog.i(
+            tag,
+            "Racing P2P candidates=${distinctCandidates.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }} " +
+                "punchTargets=${distinctPunch.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }}"
+        )
         val directResult = try {
             raceDirectAndPunchedEndpoints(
-                candidates.distinct(),
-                punchTargets.distinct(),
+                distinctCandidates,
+                distinctPunch,
                 punchSetup,
                 physNet,
                 config,
@@ -596,6 +639,7 @@ class XbConnectionManager(context: Context) {
         }
         if (directResult != null) {
             val (sock, inp, out, path) = directResult
+            DiagnosticLog.i(tag, "P2P race winner path=$path remote=${sock.remoteSocketAddress}")
             try {
                 hubSocket.close()
             } catch (_: Exception) {
@@ -605,12 +649,15 @@ class XbConnectionManager(context: Context) {
         }
 
         if (!config.allowRelay) {
+            DiagnosticLog.w(tag, "All P2P/punch candidates failed and allowRelay=false; aborting before relay")
             try {
                 hubSocket.close()
             } catch (_: Exception) {
             }
             throw IllegalStateException("直连 / IPv6 打洞未连通（已禁用香港中继，不耗香港流量）。同一校园网 Wi-Fi 存在 AP 隔离时，可开电脑「移动热点」直连(1-2ms)或平板用手机热点走 IPv6 直连")
         }
+
+        DiagnosticLog.i(tag, "P2P failed, attempting relay_bind hostId=$resolvedHostId")
 
         // Fallback to authenticated xb-hub TLS relay
         val bindPayload = JSONObject().apply {
@@ -830,7 +877,10 @@ class XbConnectionManager(context: Context) {
                     } else {
                         sock.close()
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (winner.get() == null) {
+                        DiagnosticLog.w(tag, "Direct candidate $host:$port failed", e)
+                    }
                     if (claimed) authClaimed.set(false)
                     try {
                         sock?.close()
@@ -1030,7 +1080,10 @@ class XbConnectionManager(context: Context) {
                     } else {
                         sock.close()
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (winner.get() == null) {
+                        DiagnosticLog.w(tag, "Direct candidate $host:$port failed", e)
+                    }
                     if (claimed) authClaimed.set(false)
                     try {
                         sock?.close()
@@ -1624,9 +1677,9 @@ class XbConnectionManager(context: Context) {
                 }
                 if (verified && udpSocket === ds) {
                     udpFastActive = true
-                    Log.i(tag, "UDP fast-path verified & active -> ${addr.hostAddress}:$port")
+                    DiagnosticLog.i(tag, "UDP fast-path verified & active -> ${addr.hostAddress}:$port")
                 } else if (udpSocket === ds) {
-                    Log.i(tag, "UDP fast-path probe timed out for ${addr.hostAddress}:$port; keeping TCP_NODELAY input")
+                    DiagnosticLog.i(tag, "UDP fast-path probe timed out for ${addr.hostAddress}:$port; keeping TCP_NODELAY input")
                     closeUdpFastPath()
                 }
             }

@@ -1,15 +1,23 @@
 package com.xiaobao.desk.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.xiaobao.desk.R
+import com.xiaobao.desk.core.DiagnosticLog
 import com.xiaobao.desk.core.normalizeResolutionTier
 import com.xiaobao.desk.core.normalizeTouchMode
 
@@ -123,6 +131,43 @@ class SettingsFragment : Fragment() {
         swClip.setOnCheckedChangeListener { _, _ -> persist() }
         swPrivacy.setOnCheckedChangeListener { _, _ -> persist() }
         swAutoLock.setOnCheckedChangeListener { _, _ -> persist() }
+
+        view.findViewById<Button>(R.id.btnExportLog).setOnClickListener {
+            runCatching {
+                val (displayPath, _) = DiagnosticLog.saveReportToDownloads(requireContext())
+                Toast.makeText(requireContext(), "日志已保存至: $displayPath", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(requireContext(), "保存日志失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        view.findViewById<Button>(R.id.btnCopyLog).setOnClickListener {
+            runCatching {
+                val report = DiagnosticLog.buildFullReport(requireContext())
+                val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("XiaobaoDesk-Log", report))
+                Toast.makeText(requireContext(), "诊断日志已复制到剪贴板，可直接粘贴发给微信", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(requireContext(), "复制日志失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        view.findViewById<Button>(R.id.btnShareLog).setOnClickListener {
+            runCatching {
+                val ctx = requireContext()
+                val (_, shareFile) = DiagnosticLog.saveReportToDownloads(ctx)
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", shareFile)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "XiaobaoDesk 诊断日志")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "分享诊断日志"))
+            }.onFailure { err ->
+                Toast.makeText(requireContext(), "分享日志失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun onResume() {
