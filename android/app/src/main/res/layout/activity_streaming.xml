@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.drawerlayout.widget.DrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/drawerLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- Main Streaming Canvas -->
+    <!-- Main Mirror Canvas -->
     <FrameLayout
         android:id="@+id/streamRoot"
         android:layout_width="match_parent"
@@ -39,13 +40,6 @@
             android:inputType="text|textNoSuggestions"
             android:textColor="@android:color/transparent" />
 
-        <!-- Customizable Floating Key-Mapping & Virtual Joystick Overlay -->
-        <com.xiaobao.desk.ui.OverlayEditorView
-            android:id="@+id/overlayEditorView"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:visibility="gone" />
-
         <!-- Top Floating Mini Pill -->
         <LinearLayout
             android:id="@+id/floatingControlPill"
@@ -64,7 +58,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="8dp"
                 android:fontFamily="monospace"
-                android:text="120 FPS"
+                android:text="60 FPS"
                 android:textColor="@color/xb_success"
                 android:textSize="11sp" />
 
@@ -75,7 +69,7 @@
                 android:layout_height="34dp"
                 android:minWidth="0dp"
                 android:paddingHorizontal="8dp"
-                android:text="@string/mode_touch"
+                android:text="触屏直控"
                 android:textColor="@color/xb_primary"
                 android:textSize="11sp" />
 
@@ -86,14 +80,6 @@
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/action_keyboard"
                 android:src="@drawable/ic_keyboard" />
-
-            <ImageButton
-                android:id="@+id/btnToggleOverlay"
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/action_overlay_editor"
-                android:src="@drawable/ic_gamepad" />
 
             <ImageButton
                 android:id="@+id/btnOpenQuickDrawer"
@@ -133,63 +119,7 @@
             android:textSize="11sp"
             android:visibility="gone" />
 
-        <!-- Overlay Editor Toolbar (shown when editing overlay) -->
-        <LinearLayout
-            android:id="@+id/overlayEditorToolbar"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="58dp"
-            android:layout_marginEnd="12dp"
-            android:background="@drawable/bg_floating_pill"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingHorizontal="10dp"
-            android:visibility="gone">
-
-            <Button
-                android:id="@+id/btnAddOverlayKey"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
-                android:text="@string/editor_add_key"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btnAddOverlayStick"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
-                android:text="@string/editor_add_stick"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btnSaveOverlayPreset"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
-                android:text="@string/editor_save_preset"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btnFinishOverlayEdit"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
-                android:text="@string/editor_done"
-                android:textColor="@color/xb_success"
-                android:textSize="11sp" />
-        </LinearLayout>
-
-        <!-- UU-Style Floating Virtual Mouse Action Bar -->
+        <!-- Floating Virtual Mouse Action Bar -->
         <LinearLayout
             android:id="@+id/llVirtualMouseBar"
             android:layout_width="wrap_content"
@@ -249,6 +179,41 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- Floating Unlock Hint Banner -->
+        <TextView
+            android:id="@+id/tvUnlockBanner"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="86dp"
+            android:background="@drawable/bg_floating_pill"
+            android:elevation="6dp"
+            android:paddingHorizontal="16dp"
+            android:paddingVertical="8dp"
+            android:text="正在尝试解锁，长按解锁按钮可修改密码"
+            android:textColor="#F8FAFC"
+            android:textSize="13sp"
+            android:visibility="gone" />
+
+        <!-- Bottom-center Semi-Transparent White One-Tap Unlock Overlay Pill -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnOverlayUnlock"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="32dp"
+            android:elevation="6dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:paddingHorizontal="24dp"
+            android:text="一键解锁"
+            android:textColor="#111827"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            app:backgroundTint="#E0FFFFFF"
+            app:cornerRadius="24dp" />
+
         <!-- Virtual PC Keyboard Bar -->
         <include
             android:id="@+id/virtualKeyboardInclude"
@@ -264,7 +229,7 @@
     <include
         android:id="@+id/quickControlsDrawer"
         layout="@layout/drawer_quick_controls"
-        android:layout_width="290dp"
+        android:layout_width="300dp"
         android:layout_height="match_parent"
         android:layout_gravity="end" />
 

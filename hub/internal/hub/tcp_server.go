@@ -157,6 +157,7 @@ type ctrlEnvelope struct {
 	CertSHA256   string   `json:"cert_sha256,omitempty"`
 	Endpoints    []string `json:"endpoints,omitempty"`
 	SessionID    string   `json:"session_id,omitempty"`
+	PunchID      string   `json:"punch_id,omitempty"`
 	FromDeviceID string   `json:"from_device_id,omitempty"`
 	TS           int64    `json:"ts,omitempty"`
 }
@@ -325,6 +326,46 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 			}
 			_ = cs.WriteCtrl(resp)
 
+		case "punch_offer":
+			rec, ok := s.Registry.QueryPeer(msg.HostID)
+			if !ok || rec.Control == nil {
+				_ = cs.WriteCtrl(map[string]any{
+					"type":     "punch_answer",
+					"punch_id": msg.PunchID,
+					"host_id":  msg.HostID,
+					"found":    false,
+				})
+				continue
+			}
+			punchID := msg.PunchID
+			if punchID == "" {
+				punchID = NewSessionID()
+			}
+			s.Registry.RegisterPunch(punchID, cs)
+			_ = rec.Control.WriteCtrl(map[string]any{
+				"type":           "punch_offer",
+				"punch_id":       punchID,
+				"host_id":        rec.HostID,
+				"from_device_id": authedDeviceID,
+				"endpoints":      msg.Endpoints,
+			})
+
+		case "punch_answer":
+			if clientCS := s.Registry.PopPunch(msg.PunchID); clientCS != nil {
+				hostID := msg.HostID
+				if hostID == "" {
+					hostID = registeredHostID
+				}
+				_ = clientCS.WriteCtrl(map[string]any{
+					"type":        "punch_answer",
+					"punch_id":    msg.PunchID,
+					"host_id":     hostID,
+					"found":       true,
+					"cert_sha256": msg.CertSHA256,
+					"endpoints":   msg.Endpoints,
+				})
+			}
+
 		case "relay_bind":
 			role := msg.Role
 			if role == "" {
@@ -370,7 +411,21 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
+func configureRelayConn(c net.Conn) {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	if tcp, ok := c.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetWriteBuffer(192 * 1024)
+		_ = tcp.SetReadBuffer(192 * 1024)
+	}
+}
+
 func spliceConns(a, b net.Conn) {
+	configureRelayConn(a)
+	configureRelayConn(b)
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 

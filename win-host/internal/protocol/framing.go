@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
+	"time"
 )
 
 const (
@@ -137,6 +139,20 @@ func (c *FrameConn) WriteSubcmdBytes(ch, subcmd byte, data []byte) error {
 
 func (c *FrameConn) Close() error {
 	return c.rwc.Close()
+}
+
+// Conn returns the underlying net.Conn if the wrapped ReadWriteCloser implements it.
+func (c *FrameConn) Conn() (net.Conn, bool) {
+	nc, ok := c.rwc.(net.Conn)
+	return nc, ok
+}
+
+// SetWriteDeadline sets the write deadline on the underlying net.Conn, if supported.
+func (c *FrameConn) SetWriteDeadline(t time.Time) error {
+	if nc, ok := c.rwc.(net.Conn); ok {
+		return nc.SetWriteDeadline(t)
+	}
+	return nil
 }
 
 // CtrlEnvelope is used to inspect the "type" field of any 0x01 CTRL JSON message.

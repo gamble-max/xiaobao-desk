@@ -1,12 +1,15 @@
 package com.xiaobao.desk.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.View
+import com.xiaobao.desk.core.CursorShapeState
 
 class VirtualCursorView @JvmOverloads constructor(
     context: Context,
@@ -15,6 +18,12 @@ class VirtualCursorView @JvmOverloads constructor(
 
     private var normX = 0.5f
     private var normY = 0.5f
+    private var cursorVisible = true
+    private var cursorBitmap: Bitmap? = null
+    private var hotX = 0
+    private var hotY = 0
+    private val dstRect = RectF()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -34,13 +43,32 @@ class VirtualCursorView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun setCursorShape(shape: CursorShapeState) {
+        cursorVisible = shape.visible
+        if (shape.bitmap != null) {
+            cursorBitmap = shape.bitmap
+            hotX = shape.hotX
+            hotY = shape.hotY
+        }
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (width <= 0 || height <= 0) return
+        if (!cursorVisible || width <= 0 || height <= 0) return
         val x = normX * width
         val y = normY * height
-        val s = resources.displayMetrics.density * 1.15f
+        val bmp = cursorBitmap
+        if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+            val scale = (resources.displayMetrics.density * 0.55f).coerceIn(0.6f, 1.5f)
+            val left = x - hotX * scale
+            val top = y - hotY * scale
+            dstRect.set(left, top, left + bmp.width * scale, top + bmp.height * scale)
+            canvas.drawBitmap(bmp, null, dstRect, bitmapPaint)
+            return
+        }
 
+        val s = resources.displayMetrics.density * 1.15f
         path.reset()
         path.moveTo(x, y)
         path.lineTo(x, y + 18f * s)

@@ -36,6 +36,9 @@ class MainActivity : AppCompatActivity() {
     var activeConfig: ConnectionConfig = ConnectionConfig()
         private set
 
+    var activeProfileId: String? = null
+        private set
+
     private lateinit var bottomNav: BottomNavigationView
     private lateinit var tvStatusBadge: TextView
     private lateinit var viewStatusDot: View
@@ -53,7 +56,7 @@ class MainActivity : AppCompatActivity() {
         tvStatusBadge = findViewById(R.id.tvConnectionBadge)
         viewStatusDot = findViewById(R.id.viewStatusDot)
         topBar = tvStatusBadge.parent as LinearLayout
-        findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v1.6.0"
+        findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v2.0.0"
 
         if (savedInstanceState == null) {
             showTabFragment(ConnectionFragment())
@@ -63,7 +66,6 @@ class MainActivity : AppCompatActivity() {
             when (item.itemId) {
                 R.id.nav_connect -> showTabFragment(ConnectionFragment())
                 R.id.nav_terminal -> showTabFragment(TerminalFragment())
-                R.id.nav_files -> showTabFragment(FileTransferFragment())
                 R.id.nav_settings -> showTabFragment(SettingsFragment())
                 else -> return@setOnItemSelectedListener false
             }
@@ -150,7 +152,7 @@ class MainActivity : AppCompatActivity() {
                 ConnectionProfileStore(applicationContext).upsert(profile)
 
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "配置已自动导入！请选择镜像或无线副屏模式后点击连接", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "配置已自动导入！点击连接按钮即可开始远控", Toast.LENGTH_LONG).show()
                     if (isStreaming) {
                         exitStreaming()
                     }
@@ -201,8 +203,16 @@ class MainActivity : AppCompatActivity() {
             .commit()
     }
 
-    fun startStreaming(config: ConnectionConfig) {
+    fun openTerminalTab() {
+        if (isStreaming) {
+            exitStreaming()
+        }
+        bottomNav.selectedItemId = R.id.nav_terminal
+    }
+
+    fun startStreaming(config: ConnectionConfig, profileId: String? = activeProfileId) {
         activeConfig = config
+        activeProfileId = profileId
         isStreaming = true
         topBar.visibility = View.GONE
         bottomNav.visibility = View.GONE
@@ -212,6 +222,10 @@ class MainActivity : AppCompatActivity() {
             .replace(R.id.fragmentContainer, StreamingFragment(), "STREAMING")
             .addToBackStack("STREAMING")
             .commit()
+    }
+
+    fun updateActiveConfig(config: ConnectionConfig) {
+        activeConfig = config
     }
 
     fun exitStreaming() {
@@ -249,6 +263,12 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        val streaming = supportFragmentManager.findFragmentByTag("STREAMING") as? StreamingFragment
+        streaming?.onHostWindowFocusChanged(hasFocus)
     }
 
     override fun onBackPressed() {

@@ -32,17 +32,23 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.slider.Slider
 import com.xiaobao.desk.R
+import com.xiaobao.desk.core.ConnectionPath
 import com.xiaobao.desk.core.ConnectionState
+import com.xiaobao.desk.core.HostDisplayState
 import com.xiaobao.desk.core.TouchPointer
 import com.xiaobao.desk.core.XbConnectionManager
-import kotlinx.coroutines.delay
+import com.xiaobao.desk.core.normalizeResolutionTier
+import com.xiaobao.desk.core.normalizeTouchMode
+import com.xiaobao.desk.core.resolutionTierDimensions
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
@@ -58,28 +64,54 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private lateinit var virtualCursorView: VirtualCursorView
     private lateinit var llVirtualMouseBar: LinearLayout
     private lateinit var etHiddenImeInput: EditText
-    private lateinit var overlayEditorView: OverlayEditorView
-    private lateinit var overlayToolbar: LinearLayout
     private lateinit var virtualKeyboardView: View
     private lateinit var tvStreamStats: TextView
+    private lateinit var tvPeripheralStatus: TextView
     private lateinit var btnToggleInputMode: Button
     private lateinit var floatingControlPill: LinearLayout
     private lateinit var btnMiniExpandPill: Button
-    private lateinit var switchPreserveCursor: MaterialSwitch
 
-    private var currentVideoW = 1920
-    private var currentVideoH = 1080
-    private var isVirtualMouseMode = false
-    private var autoLockOnDisconnect = false
-    private var overlayVisible = false
+    private var currentVideoW = 1280
+    private var currentVideoH = 720
+    private var touchMode: String = "native_touch"
+    private val isVirtualMouseMode: Boolean get() = touchMode == "trackpad"
+    private var currentResolution: String = "720p"
+    private var currentFps: Int = 30
+    private var suppressQuickChipCallbacks = false
+    private var suppressDisplayChipCallbacks = false
+    private lateinit var cgQuickTouchMode: ChipGroup
+    private lateinit var cgQuickResolution: ChipGroup
+    private lateinit var cgQuickFps: ChipGroup
+    private lateinit var chipQuickRes1080p: Chip
+    private lateinit var chipQuickRes2k: Chip
+    private lateinit var chipQuickFps90: Chip
+    private lateinit var chipQuickFps144: Chip
+    private lateinit var chipQuickFps200: Chip
+    private lateinit var sliderQuickMouseSensitivity: Slider
+    private lateinit var tvQuickMouseSensitivity: TextView
+    private lateinit var tvHostDisplayCurrent: TextView
+    private lateinit var btnMatchTabletAspect: Button
+    private lateinit var btnRestoreHostDisplay: Button
+    private lateinit var cgHostResolutions: ChipGroup
+    private lateinit var cgHostDpiScales: ChipGroup
+    private lateinit var btnOverlayUnlock: Button
+    private lateinit var tvUnlockBanner: TextView
+    private var privacyScreenOn = false
+    private var isHostLocked = false
+    private var btnLockHostNow: Button? = null
+    private var smoothedRttMs = -1.0
+    private var currentGatingTier = 0
+    private var poorTierStreak = 0
+    private var goodTierStreak = 0
     private var userExiting = false
-    private var reconnectAttempt = 0
+    private var wasReconnecting = false
 
-    // Direct touch & UU virtual mouse gesture state
     private val mainHandler = Handler(Looper.getMainLooper())
     private var touchSlop = 14f
     private var cursorX = 0.5f
     private var cursorY = 0.5f
+    private var relMouseRemX = 0f
+    private var relMouseRemY = 0f
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var downTouchX = 0f
@@ -95,42 +127,48 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private var lastTwoFingerY = 0f
     private var scrollOriginNormX = 0.5f
     private var scrollOriginNormY = 0.5f
-    private var nativeTouchActive = false
     private var vMouseLeftHeld = false
+    private var activeTouchPointerId = 0
     private var lastTapUpTimeMs = 0L
     private var doubleTapDragActive = false
     private var extMouseBtnMask = 0
 
     private val autoHidePillRunnable = Runnable {
         if (!isAdded || !settings.autoHideToolbar) return@Runnable
-        if (overlayEditorView.editMode) return@Runnable
+        if (::drawerLayout.isInitialized && drawerLayout.isDrawerOpen(GravityCompat.END)) {
+            schedulePillAutoHide()
+            return@Runnable
+        }
         floatingControlPill.visibility = View.GONE
         btnMiniExpandPill.visibility = View.VISIBLE
+    }
+
+    private val hideUnlockBannerRunnable = Runnable {
+        if (isAdded && ::tvUnlockBanner.isInitialized) {
+            tvUnlockBanner.visibility = View.GONE
+        }
     }
 
     private val longPressRunnable = Runnable {
         if (!multiTouchActive && !movedBeyondSlop) {
             longPressFired = true
             surfaceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            if (isVirtualMouseMode) {
-                conn.sendMouseClick(cursorX, cursorY, "right")
-            } else {
-                if (nativeTouchActive) {
-                    conn.sendTouch(listOf(TouchPointer(0, "cancel", downNormX, downNormY)))
-                    nativeTouchActive = false
+            when (touchMode) {
+                "trackpad" -> clickAtCurrentCursor("right")
+                "mouse_map" -> conn.sendMouseClick(downNormX, downNormY, "right")
+                else -> {
+                    conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", downNormX, downNormY)))
+                    conn.sendMouseClick(downNormX, downNormY, "right")
                 }
-                conn.sendMouseClick(downNormX, downNormY, "right")
             }
         }
     }
 
-    // Peripheral detection
     private var inputManager: InputManager? = null
     private var hasExternalKeyboard = false
     private var hasExternalMouse = false
     private var hasExternalGamepad = false
 
-    // Clipboard sync
     private var clipboardManager: ClipboardManager? = null
     private var lastClipText: String = ""
     private var resettingImeText = false
@@ -143,7 +181,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
-    // Gamepad state
     private var gamepadButtons = 0
 
     override fun onCreateView(
@@ -159,6 +196,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         main.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         conn = main.connectionManager
         settings = AppSettingsStore(requireContext()).load()
+        privacyScreenOn = settings.privacyScreenOnStream
         touchSlop = ViewConfiguration.get(requireContext()).scaledTouchSlop.toFloat().coerceAtLeast(10f)
 
         drawerLayout = view.findViewById(R.id.drawerLayout)
@@ -166,10 +204,12 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
             override fun onDrawerOpened(drawerView: View) {
                 drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
+                updatePointerCaptureState()
             }
 
             override fun onDrawerClosed(drawerView: View) {
                 drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED)
+                updatePointerCaptureState()
             }
         })
         streamRoot = view.findViewById(R.id.streamRoot)
@@ -177,18 +217,26 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         virtualCursorView = view.findViewById(R.id.virtualCursorView)
         llVirtualMouseBar = view.findViewById(R.id.llVirtualMouseBar)
         etHiddenImeInput = view.findViewById(R.id.etHiddenImeInput)
-        overlayEditorView = view.findViewById(R.id.overlayEditorView)
-        overlayToolbar = view.findViewById(R.id.overlayEditorToolbar)
         virtualKeyboardView = view.findViewById(R.id.virtualKeyboardInclude)
         tvStreamStats = view.findViewById(R.id.tvStreamStats)
+        tvPeripheralStatus = view.findViewById(R.id.tvPeripheralStatus)
         btnToggleInputMode = view.findViewById(R.id.btnToggleInputMode)
         floatingControlPill = view.findViewById(R.id.floatingControlPill)
         btnMiniExpandPill = view.findViewById(R.id.btnMiniExpandPill)
-        switchPreserveCursor = view.findViewById(R.id.switchPreserveCursor)
+        btnOverlayUnlock = view.findViewById(R.id.btnOverlayUnlock)
+        tvUnlockBanner = view.findViewById(R.id.tvUnlockBanner)
+        btnOverlayUnlock.setOnClickListener {
+            triggerUnlockFromUi(closeDrawer = false)
+        }
+        btnOverlayUnlock.setOnLongClickListener {
+            showUnlockPasswordDialog(sendImmediately = false)
+            true
+        }
 
-        isVirtualMouseMode = settings.defaultVirtualMouse
-        autoLockOnDisconnect = settings.autoLockOnDisconnect
-        applyVirtualMouseUi()
+        touchMode = normalizeTouchMode(settings.defaultTouchMode)
+        currentResolution = resolutionTierFromDimensions(main.activeConfig.width, main.activeConfig.height, settings.defaultResolution)
+        currentFps = main.activeConfig.fps.coerceIn(30, 200)
+        applyTouchModeUi()
 
         streamRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateSurfaceAspectRatio()
@@ -203,8 +251,26 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
         }
 
+        surfaceView.isFocusable = true
+        surfaceView.isFocusableInTouchMode = true
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { _, event -> handleSurfaceTouch(event) }
+        surfaceView.setOnHoverListener { _, event ->
+            if (settings.autoConnectPeripherals &&
+                (event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
+                    event.isFromSource(InputDevice.SOURCE_MOUSE))
+            ) {
+                if (!hasExternalMouse) {
+                    hasExternalMouse = true
+                }
+                updatePointerCaptureState()
+                true
+            } else {
+                false
+            }
+        }
+        surfaceView.setOnCapturedPointerListener { _, event -> handleCapturedPointer(event) }
+        surfaceView.post { updatePointerCaptureState() }
 
         setupHiddenImeInput()
         setupVirtualMouseBar(view)
@@ -217,20 +283,13 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             conn.sendKey(vk, scan, down, ext)
         }
 
-        overlayEditorView.setItems(OverlayPresetStore.loadPreset(requireContext()))
-        overlayEditorView.listener = object : OverlayEditorView.InputListener {
-            override fun onOverlayKey(vk: Int, scan: Int, down: Boolean, ext: Boolean) {
-                conn.sendKey(vk, scan, down, ext)
-            }
-
-            override fun onEditItemRequested(item: OverlayItem) {
-                showEditOverlayItemDialog(item)
-            }
-        }
-
         btnToggleInputMode.setOnClickListener {
-            isVirtualMouseMode = !isVirtualMouseMode
-            applyVirtualMouseUi()
+            val nextMode = when (touchMode) {
+                "mouse_map" -> "native_touch"
+                "native_touch" -> "trackpad"
+                else -> "mouse_map"
+            }
+            setTouchMode(nextMode)
             schedulePillAutoHide()
         }
 
@@ -240,14 +299,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             if (show && settings.autoShowIme && !hasExternalKeyboard) {
                 showSoftIme()
             }
-            schedulePillAutoHide()
-        }
-
-        view.findViewById<ImageButton>(R.id.btnToggleOverlay).setOnClickListener {
-            overlayVisible = !overlayVisible
-            overlayEditorView.editMode = false
-            overlayToolbar.visibility = View.GONE
-            overlayEditorView.visibility = if (overlayVisible) View.VISIBLE else View.GONE
             schedulePillAutoHide()
         }
 
@@ -267,27 +318,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
 
         schedulePillAutoHide()
-
-        view.findViewById<Button>(R.id.btnAddOverlayKey).setOnClickListener {
-            val newItem = OverlayItem(type = OverlayItemType.KEY_BUTTON, label = "Space", normX = 0.5f, normY = 0.5f, vk = 0x20, scan = 0x39)
-            overlayEditorView.items.add(newItem)
-            overlayEditorView.invalidate()
-        }
-        view.findViewById<Button>(R.id.btnAddOverlayStick).setOnClickListener {
-            val stick = OverlayItem(type = OverlayItemType.WASD_STICK, label = "WASD", normX = 0.2f, normY = 0.7f, radiusDp = 56f)
-            overlayEditorView.items.add(stick)
-            overlayEditorView.invalidate()
-        }
-        view.findViewById<Button>(R.id.btnSaveOverlayPreset).setOnClickListener {
-            OverlayPresetStore.savePreset(requireContext(), overlayEditorView.items)
-            Toast.makeText(requireContext(), "Keymap JSON saved", Toast.LENGTH_SHORT).show()
-        }
-        view.findViewById<Button>(R.id.btnFinishOverlayEdit).setOnClickListener {
-            OverlayPresetStore.savePreset(requireContext(), overlayEditorView.items)
-            overlayEditorView.editMode = false
-            overlayToolbar.visibility = View.GONE
-        }
-
         setupQuickDrawer(view)
         setupPeripheralsAndClipboard()
         observeStatsAndEvents()
@@ -296,7 +326,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private fun schedulePillAutoHide() {
         mainHandler.removeCallbacks(autoHidePillRunnable)
         if (::settings.isInitialized && settings.autoHideToolbar && floatingControlPill.visibility == View.VISIBLE) {
-            mainHandler.postDelayed(autoHidePillRunnable, 4000L)
+            mainHandler.postDelayed(autoHidePillRunnable, 8000L)
         }
     }
 
@@ -306,11 +336,68 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         schedulePillAutoHide()
     }
 
-    private fun applyVirtualMouseUi() {
-        btnToggleInputMode.text = if (isVirtualMouseMode) "虚拟鼠标" else "触屏手势"
-        virtualCursorView.visibility = if (isVirtualMouseMode) View.VISIBLE else View.GONE
+    private fun resolutionTierFromDimensions(w: Int, h: Int, fallback: String): String = when {
+        w <= 0 || h <= 0 -> normalizeResolutionTier(fallback)
+        h <= 540 -> "480p"
+        h <= 800 -> "720p"
+        h <= 1200 -> "1080p"
+        else -> "2k"
+    }
+
+    private fun setTouchMode(mode: String) {
+        val normalized = normalizeTouchMode(mode)
+        if (touchMode == normalized) return
+        touchMode = normalized
+        settings = settings.copy(
+            defaultTouchMode = normalized,
+            defaultVirtualMouse = normalized == "trackpad"
+        )
+        AppSettingsStore(requireContext()).save(settings)
+        applyTouchModeUi()
+        syncClientCursorMode()
+        if (::cgQuickTouchMode.isInitialized) {
+            suppressQuickChipCallbacks = true
+            when (normalized) {
+                "native_touch" -> cgQuickTouchMode.check(R.id.chipQuickModeNativeTouch)
+                "trackpad" -> cgQuickTouchMode.check(R.id.chipQuickModeTrackpad)
+                else -> cgQuickTouchMode.check(R.id.chipQuickModeMouseMap)
+            }
+            suppressQuickChipCallbacks = false
+        }
+    }
+
+    private fun sendRelativeMouseDelta(rawDx: Float, rawDy: Float) {
+        relMouseRemX += rawDx
+        relMouseRemY += rawDy
+        val dx = relMouseRemX.toInt()
+        val dy = relMouseRemY.toInt()
+        relMouseRemX -= dx
+        relMouseRemY -= dy
+        if (dx != 0 || dy != 0) {
+            conn.sendMouseRel(dx, dy)
+        }
+    }
+
+    private fun clickAtCurrentCursor(button: String) {
+        conn.sendMouseButton(button, true)
+        mainHandler.postDelayed({
+            if (::conn.isInitialized) conn.sendMouseButton(button, false)
+        }, 16L)
+    }
+
+    private fun syncClientCursorMode() {
+        if (!::conn.isInitialized || !::settings.isInitialized) return
+        conn.sendClientCursorMode(false)
+    }
+
+    private fun applyTouchModeUi() {
+        btnToggleInputMode.text = when (touchMode) {
+            "native_touch" -> "原生触屏"
+            "trackpad" -> "虚拟触控板"
+            else -> "触屏鼠控"
+        }
+        virtualCursorView.visibility = View.GONE
         llVirtualMouseBar.visibility = if (isVirtualMouseMode) View.VISIBLE else View.GONE
-        virtualCursorView.setCursorPosition(cursorX, cursorY)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -321,26 +408,26 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 MotionEvent.ACTION_DOWN -> {
                     v.isPressed = true
                     vMouseLeftHeld = true
-                    conn.sendMouseButton("left", true, cursorX, cursorY)
+                    conn.sendMouseButton("left", true)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
                     vMouseLeftHeld = false
-                    conn.sendMouseButton("left", false, cursorX, cursorY)
+                    conn.sendMouseButton("left", false)
                     true
                 }
                 else -> false
             }
         }
         root.findViewById<Button>(R.id.btnVMouseWheelUp).setOnClickListener {
-            conn.sendMouseWheel(0, 120, cursorX, cursorY)
+            conn.sendMouseWheel(0, 120)
         }
         root.findViewById<Button>(R.id.btnVMouseWheelDown).setOnClickListener {
-            conn.sendMouseWheel(0, -120, cursorX, cursorY)
+            conn.sendMouseWheel(0, -120)
         }
         root.findViewById<Button>(R.id.btnVMouseRight).setOnClickListener {
-            conn.sendMouseClick(cursorX, cursorY, "right")
+            clickAtCurrentCursor("right")
         }
     }
 
@@ -357,7 +444,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 if (resettingImeText) return
                 val str = s?.toString() ?: ""
                 if (str.isEmpty()) {
-                    // Backspace deleted sentinel space
                     conn.sendKey(0x08, 0x0E, true, false)
                     conn.sendKey(0x08, 0x0E, false, false)
                 } else {
@@ -412,7 +498,12 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     }
 
     private fun scanExternalPeripherals(showToast: Boolean) {
-        if (!settings.autoConnectPeripherals) return
+        if (!settings.autoConnectPeripherals) {
+            if (::tvPeripheralStatus.isInitialized) {
+                tvPeripheralStatus.text = "外设直通：已在设置中关闭"
+            }
+            return
+        }
         val im = inputManager ?: return
         var kb = false
         var mouse = false
@@ -421,15 +512,18 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             val dev = im.getInputDevice(id) ?: continue
             if (dev.isVirtual) continue
             val src = dev.sources
+            val isMouseLike = (src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                (src and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE ||
+                (src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+            if (isMouseLike) {
+                mouse = true
+            }
             val isExt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) dev.isExternal else true
             if (!isExt) continue
             if ((src and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
                 dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
             ) {
                 kb = true
-            }
-            if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
-                mouse = true
             }
             if ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                 (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
@@ -438,15 +532,86 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
         }
         hasExternalKeyboard = kb
+        val mouseChanged = hasExternalMouse != mouse
         hasExternalMouse = mouse
         hasExternalGamepad = pad
-        if (showToast && (kb || mouse || pad)) {
-            val list = mutableListOf<String>()
-            if (kb) list.add("外接键盘")
-            if (mouse) list.add("外接鼠标")
-            if (pad) list.add("手柄")
+        if (mouseChanged) {
+            applyTouchModeUi()
+            syncClientCursorMode()
+        }
+        val list = mutableListOf<String>()
+        if (kb) list.add("外接键盘")
+        if (mouse) list.add("外接鼠标")
+        if (pad) list.add("手柄")
+        if (::tvPeripheralStatus.isInitialized) {
+            tvPeripheralStatus.text = if (list.isEmpty()) {
+                "外设直通：未检测到外接键鼠/手柄"
+            } else {
+                "外设直通已接入：${list.joinToString(" / ")}"
+            }
+        }
+        if (showToast && list.isNotEmpty()) {
             Toast.makeText(requireContext(), "已自动接入${list.joinToString(" / ")}", Toast.LENGTH_SHORT).show()
         }
+        if (::surfaceView.isInitialized) {
+            updatePointerCaptureState()
+        }
+    }
+
+    fun onHostWindowFocusChanged(hasFocus: Boolean) {
+        if (!isAdded || !::surfaceView.isInitialized) return
+        if (hasFocus) {
+            updatePointerCaptureState()
+        } else if (surfaceView.hasPointerCapture()) {
+            surfaceView.releasePointerCapture()
+        }
+    }
+
+    private fun updatePointerCaptureState() {
+        if (!isAdded || !::surfaceView.isInitialized || !::drawerLayout.isInitialized) return
+        val shouldCapture = hasExternalMouse &&
+            settings.autoConnectPeripherals &&
+            !drawerLayout.isDrawerOpen(GravityCompat.END) &&
+            (activity?.hasWindowFocus() == true)
+        if (shouldCapture) {
+            if (!surfaceView.hasFocus()) {
+                surfaceView.requestFocus()
+            }
+            if (!surfaceView.hasPointerCapture()) {
+                surfaceView.requestPointerCapture()
+            }
+        } else if (surfaceView.hasPointerCapture()) {
+            relMouseRemX = 0f
+            relMouseRemY = 0f
+            surfaceView.releasePointerCapture()
+        }
+    }
+
+    private fun handleCapturedPointer(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                if (event.x != 0f || event.y != 0f) {
+                    val sens = settings.mouseSensitivity.coerceIn(0.5f, 3.0f)
+                    sendRelativeMouseDelta(event.x * sens, event.y * sens)
+                }
+                syncExternalMouseButtons(event.buttonState)
+            }
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                syncExternalMouseButtons(event.buttonState)
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val v = (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).roundToInt()
+                val h = (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).roundToInt()
+                if (h != 0 || v != 0) {
+                    conn.sendMouseWheel(h, v)
+                }
+            }
+        }
+        return true
     }
 
     override fun onInputDeviceAdded(deviceId: Int) {
@@ -464,118 +629,157 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private fun setupQuickDrawer(root: View) {
         val main = requireActivity() as MainActivity
         val switchViewOnly = root.findViewById<MaterialSwitch>(R.id.switchViewOnly)
-        val switchMuteHost = root.findViewById<MaterialSwitch>(R.id.switchMuteHost)
-        val switchSuperScreen = root.findViewById<MaterialSwitch>(R.id.switchDrawerSuperScreen)
-        val switchPrivacyScreen = root.findViewById<MaterialSwitch>(R.id.switchPrivacyScreen)
-        val switchAutoLock = root.findViewById<MaterialSwitch>(R.id.switchAutoLock)
+        val switchStreamAudio = root.findViewById<MaterialSwitch>(R.id.switchStreamAudio)
+        cgQuickTouchMode = root.findViewById(R.id.cgQuickTouchMode)
+        cgQuickResolution = root.findViewById(R.id.cgQuickResolution)
+        cgQuickFps = root.findViewById(R.id.cgQuickFps)
+        chipQuickRes1080p = root.findViewById(R.id.chipQuickRes1080p)
+        chipQuickRes2k = root.findViewById(R.id.chipQuickRes2k)
+        chipQuickFps90 = root.findViewById(R.id.chipQuickFps90)
+        chipQuickFps144 = root.findViewById(R.id.chipQuickFps144)
+        chipQuickFps200 = root.findViewById(R.id.chipQuickFps200)
+        sliderQuickMouseSensitivity = root.findViewById(R.id.sliderQuickMouseSensitivity)
+        tvQuickMouseSensitivity = root.findViewById(R.id.tvQuickMouseSensitivity)
+        tvHostDisplayCurrent = root.findViewById(R.id.tvHostDisplayCurrent)
+        btnMatchTabletAspect = root.findViewById(R.id.btnMatchTabletAspect)
+        btnRestoreHostDisplay = root.findViewById(R.id.btnRestoreHostDisplay)
+        cgHostResolutions = root.findViewById(R.id.cgHostResolutions)
+        cgHostDpiScales = root.findViewById(R.id.cgHostDpiScales)
 
-        switchSuperScreen.isChecked = main.activeConfig.superScreen
-        switchMuteHost.isChecked = settings.muteHostOnStream
-        switchPrivacyScreen.isChecked = settings.privacyScreenOnStream
-        switchPreserveCursor.isChecked = settings.preserveHostCursor
-        switchAutoLock.isChecked = autoLockOnDisconnect
-
-        // Apply default host mute, cursor preservation & optional privacy screen on stream entry; ensure input is unlocked
-        conn.setViewOnly(false)
-        conn.sendPreserveCursor(settings.preserveHostCursor)
-        conn.setMuteHost(settings.muteHostOnStream)
-        if (settings.privacyScreenOnStream) {
-            conn.sendPrivacyScreen(true)
+        val snappedSens = ((settings.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).toInt() / 10f)
+        sliderQuickMouseSensitivity.value = snappedSens
+        tvQuickMouseSensitivity.text = String.format(java.util.Locale.US, "%.1fx", snappedSens)
+        sliderQuickMouseSensitivity.addOnChangeListener { _, v, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            val clean = v.coerceIn(0.5f, 3.0f)
+            tvQuickMouseSensitivity.text = String.format(java.util.Locale.US, "%.1fx", clean)
+            settings = settings.copy(mouseSensitivity = clean)
+            AppSettingsStore(requireContext()).save(settings)
         }
+
+        btnMatchTabletAspect.setOnClickListener {
+            val (tw, th) = getNativeDisplayMode()
+            val aspect = tw.toDouble() / th.coerceAtLeast(1).toDouble()
+            conn.setHostDisplay(matchAspect = true, aspect = aspect)
+            Toast.makeText(requireContext(), "正在匹配平板屏幕比例...", Toast.LENGTH_SHORT).show()
+        }
+        btnRestoreHostDisplay.setOnClickListener {
+            conn.restoreHostDisplay()
+            Toast.makeText(requireContext(), "正在还原电脑原始分辨率与缩放...", Toast.LENGTH_SHORT).show()
+        }
+
+        suppressQuickChipCallbacks = true
+        when (touchMode) {
+            "native_touch" -> cgQuickTouchMode.check(R.id.chipQuickModeNativeTouch)
+            "trackpad" -> cgQuickTouchMode.check(R.id.chipQuickModeTrackpad)
+            else -> cgQuickTouchMode.check(R.id.chipQuickModeMouseMap)
+        }
+        checkQuickResolutionChip(currentResolution)
+        checkQuickFpsChip(currentFps)
+        suppressQuickChipCallbacks = false
+
+        cgQuickTouchMode.setOnCheckedStateChangeListener { _, _ ->
+            if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
+            val mode = when (cgQuickTouchMode.checkedChipId) {
+                R.id.chipQuickModeNativeTouch -> "native_touch"
+                R.id.chipQuickModeTrackpad -> "trackpad"
+                else -> "mouse_map"
+            }
+            setTouchMode(mode)
+        }
+
+        cgQuickResolution.setOnCheckedStateChangeListener { _, _ ->
+            if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
+            val res = when (cgQuickResolution.checkedChipId) {
+                R.id.chipQuickRes480p -> "480p"
+                R.id.chipQuickRes720p -> "720p"
+                R.id.chipQuickRes2k -> "2k"
+                else -> "1080p"
+            }
+            applyResolutionAndFps(res, currentFps, sendToHost = true)
+        }
+
+        cgQuickFps.setOnCheckedStateChangeListener { _, _ ->
+            if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
+            val fps = when (cgQuickFps.checkedChipId) {
+                R.id.chipQuickFps30 -> 30
+                R.id.chipQuickFps90 -> 90
+                R.id.chipQuickFps144 -> 144
+                R.id.chipQuickFps200 -> 200
+                else -> 60
+            }
+            applyResolutionAndFps(currentResolution, fps, sendToHost = true)
+        }
+
+        switchStreamAudio.isChecked = settings.playStreamAudio
+        conn.audioPlayer.muted = !settings.playStreamAudio
+        conn.setViewOnly(false)
+        conn.sendPreserveCursor(false)
+        conn.setMuteHost(settings.muteHostOnStream)
 
         switchViewOnly.setOnCheckedChangeListener { _, checked -> conn.setViewOnly(checked) }
-        switchMuteHost.setOnCheckedChangeListener { _, checked -> conn.setMuteHost(checked) }
-        switchPrivacyScreen.setOnCheckedChangeListener { _, checked -> conn.sendPrivacyScreen(checked) }
-        switchPreserveCursor.setOnCheckedChangeListener { _, checked -> conn.sendPreserveCursor(checked) }
-        switchSuperScreen.setOnCheckedChangeListener { _, checked ->
-            if (checked) {
-                val (w, h, hz) = getScaledSecondaryMode()
-                conn.setSuperScreen(w, h, hz, true, settings.migrateWindowsOnExtended)
-                conn.setEncoder(w, h, main.activeConfig.fps, main.activeConfig.bitrateKbps, main.activeConfig.codec)
-            } else {
-                conn.setSuperScreen(0, 0, 0, false, false)
-                conn.setEncoder(0, 0, main.activeConfig.fps, main.activeConfig.bitrateKbps, main.activeConfig.codec)
-            }
-        }
-        switchAutoLock.setOnCheckedChangeListener { _, checked ->
-            autoLockOnDisconnect = checked
-        }
-
-        root.findViewById<Button>(R.id.btnMigrateWindows).setOnClickListener {
-            conn.sendHostAction("migrate_windows")
-            drawerLayout.closeDrawer(GravityCompat.END)
+        switchStreamAudio.setOnCheckedChangeListener { _, checked ->
+            conn.audioPlayer.muted = !checked
+            settings = settings.copy(playStreamAudio = checked)
+            AppSettingsStore(requireContext()).save(settings)
         }
 
         root.findViewById<Button>(R.id.btnShowDesktop).setOnClickListener {
             conn.sendHostAction("show_desktop")
             drawerLayout.closeDrawer(GravityCompat.END)
         }
-        root.findViewById<Button>(R.id.btnTaskView).setOnClickListener {
-            conn.sendHostAction("task_view")
-            drawerLayout.closeDrawer(GravityCompat.END)
-        }
         root.findViewById<Button>(R.id.btnSwitchMonitor).setOnClickListener {
             conn.sendHostAction("switch_monitor")
             drawerLayout.closeDrawer(GravityCompat.END)
         }
-        root.findViewById<Button>(R.id.btnLockHostNow).setOnClickListener {
-            conn.sendHostAction("lock")
+        val lockBtn = root.findViewById<Button>(R.id.btnLockHostNow)
+        btnLockHostNow = lockBtn
+        updateLockStateUi(isHostLocked)
+        lockBtn.setOnClickListener {
+            if (!isHostLocked) {
+                conn.sendHostAction("lock")
+                updateLockStateUi(true)
+                Toast.makeText(requireContext(), "已锁屏，可点击一键解锁", Toast.LENGTH_SHORT).show()
+            } else {
+                triggerUnlockFromUi(closeDrawer = true)
+            }
+        }
+        lockBtn.setOnLongClickListener {
+            showUnlockPasswordDialog(sendImmediately = false)
+            true
+        }
+        val btnPrivacyScreen = root.findViewById<Button>(R.id.btnPrivacyScreen)
+        btnPrivacyScreen.text = if (privacyScreenOn) "关闭黑屏" else "隐私黑屏"
+        btnPrivacyScreen.setOnClickListener {
+            privacyScreenOn = !privacyScreenOn
+            conn.sendPrivacyScreen(privacyScreenOn)
+            btnPrivacyScreen.text = if (privacyScreenOn) "关闭黑屏" else "隐私黑屏"
+        }
+        root.findViewById<Button>(R.id.btnSwitchToTerminal).setOnClickListener {
+            userExiting = true
             drawerLayout.closeDrawer(GravityCompat.END)
-        }
-        root.findViewById<Button>(R.id.btnEditOverlayFromDrawer).setOnClickListener {
-            drawerLayout.closeDrawer(GravityCompat.END)
-            overlayVisible = true
-            overlayEditorView.visibility = View.VISIBLE
-            overlayEditorView.editMode = true
-            overlayToolbar.visibility = View.VISIBLE
-        }
-        root.findViewById<Button>(R.id.btnRemoteReboot).setOnClickListener {
-            confirmHostPowerAction("Remote Reboot", "Reboot the Windows host PC?", "reboot")
-        }
-        root.findViewById<Button>(R.id.btnRemoteShutdown).setOnClickListener {
-            confirmHostPowerAction("Remote Shutdown", "Shut down the Windows host PC?", "shutdown")
+            if (privacyScreenOn) {
+                privacyScreenOn = false
+                conn.sendPrivacyScreen(false)
+            }
+            conn.setMuteHost(false)
+            conn.sendStreamEnable(false)
+            main.openTerminalTab()
         }
         root.findViewById<Button>(R.id.btnExitStream).setOnClickListener {
             userExiting = true
             drawerLayout.closeDrawer(GravityCompat.END)
-            conn.setSuperScreen(0, 0, 0, false, false)
-            conn.sendPrivacyScreen(false)
-            conn.setMuteHost(false)
-            conn.sendStreamEnable(false)
-            if (autoLockOnDisconnect) {
+            if (privacyScreenOn) {
+                privacyScreenOn = false
+                conn.sendPrivacyScreen(false)
+            }
+            if (settings.autoLockOnDisconnect) {
                 conn.sendHostAction("lock")
             }
+            conn.setMuteHost(false)
+            conn.sendStreamEnable(false)
             main.exitStreaming()
         }
-    }
-
-    private fun confirmHostPowerAction(title: String, msg: String, cmd: String) {
-        AlertDialog.Builder(requireContext())
-            .setTitle(title)
-            .setMessage(msg)
-            .setPositiveButton("Confirm") { _, _ -> conn.sendHostAction(cmd) }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showEditOverlayItemDialog(item: OverlayItem) {
-        val labels = KeyCodeMapper.PRESET_KEYS.map { it.first }.toTypedArray()
-        AlertDialog.Builder(requireContext())
-            .setTitle("Configure ${item.label}")
-            .setItems(labels) { _, which ->
-                val (label, mapping) = KeyCodeMapper.PRESET_KEYS[which]
-                item.label = label
-                item.vk = mapping.vk
-                item.scan = mapping.scan
-                item.ext = mapping.ext
-                overlayEditorView.invalidate()
-            }
-            .setNeutralButton("Delete") { _, _ ->
-                overlayEditorView.items.removeAll { it.id == item.id }
-                overlayEditorView.invalidate()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun updateSurfaceAspectRatio() {
@@ -602,45 +806,251 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
-    private fun getNativeDisplayMode(): Triple<Int, Int, Int> {
-        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            requireActivity().display
-        } else {
-            @Suppress("DEPRECATION")
-            requireActivity().windowManager.defaultDisplay
-        }
-        val mode = display?.mode
-        val w = mode?.physicalWidth ?: resources.displayMetrics.widthPixels
-        val h = mode?.physicalHeight ?: resources.displayMetrics.heightPixels
-        val hz = mode?.refreshRate?.roundToInt() ?: 60
-        return Triple(maxOf(w, h), minOf(w, h), hz)
+    private fun getNativeDisplayMode(): Pair<Int, Int> {
+        val w = resources.displayMetrics.widthPixels
+        val h = resources.displayMetrics.heightPixels
+        return maxOf(w, h) to minOf(w, h)
     }
 
-    private fun getScaledSecondaryMode(): Triple<Int, Int, Int> {
-        val (nw, nh, hz) = getNativeDisplayMode()
-        val scale = if (::settings.isInitialized) settings.secondaryScale.coerceIn(1.0f, 1.5f) else 1.20f
-        val sw = ((nw / scale).roundToInt() and 1.inv()).coerceAtLeast(1280)
-        val sh = ((nh / scale).roundToInt() and 1.inv()).coerceAtLeast(720)
-        return Triple(sw, sh, hz)
+    private fun checkQuickResolutionChip(res: String) {
+        when (normalizeResolutionTier(res)) {
+            "480p" -> cgQuickResolution.check(R.id.chipQuickRes480p)
+            "720p" -> cgQuickResolution.check(R.id.chipQuickRes720p)
+            "2k" -> cgQuickResolution.check(R.id.chipQuickRes2k)
+            else -> cgQuickResolution.check(R.id.chipQuickRes1080p)
+        }
+    }
+
+    private fun checkQuickFpsChip(fps: Int) {
+        when {
+            fps <= 30 -> cgQuickFps.check(R.id.chipQuickFps30)
+            fps <= 60 -> cgQuickFps.check(R.id.chipQuickFps60)
+            fps <= 90 -> cgQuickFps.check(R.id.chipQuickFps90)
+            fps <= 144 -> cgQuickFps.check(R.id.chipQuickFps144)
+            else -> cgQuickFps.check(R.id.chipQuickFps200)
+        }
+    }
+
+    private fun applyResolutionAndFps(res: String, fps: Int, sendToHost: Boolean, persistDefaults: Boolean = true) {
+        val normRes = normalizeResolutionTier(res)
+        val clampedFps = fps.coerceIn(30, 200)
+        currentResolution = normRes
+        currentFps = clampedFps
+
+        val (w, h) = resolutionTierDimensions(normRes)
+        val main = activity as? MainActivity
+        if (main != null) {
+            val updatedCfg = main.activeConfig.copy(width = w, height = h, fps = clampedFps)
+            main.updateActiveConfig(updatedCfg)
+            if (sendToHost) {
+                conn.setEncoder(w, h, clampedFps, updatedCfg.bitrateKbps, updatedCfg.codec)
+                conn.requestKeyframe()
+            }
+            if (persistDefaults) {
+                val pid = main.activeProfileId
+                if (!pid.isNullOrBlank()) {
+                    val pStore = ConnectionProfileStore(requireContext())
+                    val existing = pStore.loadAll().firstOrNull { it.id == pid }
+                    if (existing != null) {
+                        pStore.upsert(existing.copy(resolution = normRes, fps = clampedFps))
+                    }
+                }
+            }
+        }
+        if (persistDefaults) {
+            settings = settings.copy(defaultResolution = normRes, defaultFps = clampedFps)
+            AppSettingsStore(requireContext()).save(settings)
+        }
+    }
+
+    private fun updateLockStateUi(locked: Boolean) {
+        isHostLocked = locked
+        btnLockHostNow?.text = if (locked) "一键解锁" else "锁屏电脑"
+        if (::btnOverlayUnlock.isInitialized) {
+            btnOverlayUnlock.visibility = if (locked) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun showUnlockHintBanner(
+        msg: String = "正在尝试解锁，长按解锁按钮可修改密码",
+        durationMs: Long = 3800L
+    ) {
+        if (!::tvUnlockBanner.isInitialized) return
+        mainHandler.removeCallbacks(hideUnlockBannerRunnable)
+        tvUnlockBanner.text = msg
+        tvUnlockBanner.visibility = View.VISIBLE
+        mainHandler.postDelayed(hideUnlockBannerRunnable, durationMs)
+    }
+
+    private fun triggerUnlockFromUi(closeDrawer: Boolean) {
+        if (settings.unlockConfigured || settings.unlockPassword.isNotEmpty()) {
+            conn.sendUnlockHost(settings.unlockPassword)
+            if (closeDrawer && ::drawerLayout.isInitialized) {
+                drawerLayout.closeDrawer(GravityCompat.END)
+            }
+            showUnlockHintBanner()
+        } else {
+            showUnlockPasswordDialog(sendImmediately = true)
+        }
+    }
+
+    private fun renderHostDisplayState(st: HostDisplayState) {
+        if (!::cgHostResolutions.isInitialized || !::cgHostDpiScales.isInitialized) return
+        val statusSuffix = if (st.modified) "（已调整，断开还原）" else ""
+        tvHostDisplayCurrent.text = if (st.width > 0 && st.height > 0) {
+            "当前电脑：${st.width}×${st.height} @${st.hz}Hz · ${st.scale}%$statusSuffix"
+        } else {
+            "电脑屏幕：读取中..."
+        }
+        btnRestoreHostDisplay.isEnabled = st.modified
+        btnRestoreHostDisplay.alpha = if (st.modified) 1f else 0.45f
+
+        suppressDisplayChipCallbacks = true
+        cgHostResolutions.removeAllViews()
+        for (m in st.modes) {
+            val chip = Chip(
+                requireContext(),
+                null,
+                com.google.android.material.R.attr.chipStyle
+            ).apply {
+                text = "${m.width}×${m.height}"
+                textSize = 11f
+                isCheckable = true
+                isChecked = (m.width == st.width && m.height == st.height)
+                setEnsureMinTouchTargetSize(false)
+                setOnClickListener {
+                    if (suppressDisplayChipCallbacks) return@setOnClickListener
+                    conn.setHostDisplay(width = m.width, height = m.height)
+                }
+            }
+            cgHostResolutions.addView(chip)
+        }
+
+        cgHostDpiScales.removeAllViews()
+        for (sc in st.scales) {
+            val chip = Chip(
+                requireContext(),
+                null,
+                com.google.android.material.R.attr.chipStyle
+            ).apply {
+                text = "${sc}%"
+                textSize = 11f
+                isCheckable = true
+                isChecked = (sc == st.scale)
+                setEnsureMinTouchTargetSize(false)
+                setOnClickListener {
+                    if (suppressDisplayChipCallbacks) return@setOnClickListener
+                    conn.setHostDisplay(scale = sc)
+                }
+            }
+            cgHostDpiScales.addView(chip)
+        }
+        suppressDisplayChipCallbacks = false
+    }
+
+    private fun setChipAllowed(chip: Chip, allowed: Boolean) {
+        chip.isEnabled = allowed
+        chip.alpha = if (allowed) 1f else 0.38f
+    }
+
+    private fun updateNetworkGating(path: ConnectionPath, rttMs: Long) {
+        if (!::cgQuickResolution.isInitialized || !::cgQuickFps.isInitialized) return
+        val isRelay = path == ConnectionPath.RELAY_HUB
+        val effectiveRtt = if (rttMs <= 0L) 10L else rttMs
+
+        var tierSteppedWorse = false
+        if (isRelay) {
+            currentGatingTier = if (effectiveRtt <= 85L) 2 else 3
+            poorTierStreak = 0
+            goodTierStreak = 0
+        } else {
+            smoothedRttMs = if (smoothedRttMs < 0.0) {
+                effectiveRtt.toDouble()
+            } else {
+                smoothedRttMs * 0.78 + effectiveRtt.toDouble() * 0.22
+            }
+            val avg = smoothedRttMs
+            val targetTier = when {
+                avg > 95.0 -> 3
+                avg > 52.0 -> 2
+                avg > 26.0 -> 1
+                avg <= 18.0 -> 0
+                avg <= 40.0 -> minOf(currentGatingTier, 1)
+                avg <= 78.0 -> minOf(currentGatingTier, 2)
+                else -> currentGatingTier
+            }
+            if (targetTier > currentGatingTier) {
+                poorTierStreak++
+                goodTierStreak = 0
+                if (poorTierStreak >= 6) {
+                    currentGatingTier = minOf(3, currentGatingTier + 1)
+                    poorTierStreak = 0
+                    tierSteppedWorse = true
+                }
+            } else if (targetTier < currentGatingTier) {
+                goodTierStreak++
+                poorTierStreak = 0
+                if (goodTierStreak >= 2) {
+                    currentGatingTier = maxOf(0, currentGatingTier - 1)
+                    goodTierStreak = 0
+                }
+            } else {
+                poorTierStreak = 0
+                goodTierStreak = 0
+            }
+        }
+
+        val allow2k = !isRelay && currentGatingTier <= 1
+        val allow1080p = currentGatingTier <= 2
+        val allow90 = !isRelay && currentGatingTier <= 2
+        val allow144 = !isRelay && currentGatingTier <= 1
+        val allow200 = !isRelay && currentGatingTier == 0
+
+        setChipAllowed(chipQuickRes2k, allow2k)
+        setChipAllowed(chipQuickRes1080p, allow1080p)
+        setChipAllowed(chipQuickFps90, allow90)
+        setChipAllowed(chipQuickFps144, allow144)
+        setChipAllowed(chipQuickFps200, allow200)
+
+        if (isRelay || tierSteppedWorse) {
+            var targetRes = currentResolution
+            if (targetRes == "2k" && !allow2k) {
+                targetRes = if (allow1080p) "1080p" else "720p"
+            } else if (targetRes == "1080p" && !allow1080p) {
+                targetRes = "720p"
+            }
+
+            var targetFps = currentFps
+            if (targetFps > 144 && !allow200) targetFps = 144
+            if (targetFps > 90 && !allow144) targetFps = 90
+            if (targetFps > 60 && !allow90) targetFps = 60
+
+            if (targetRes != currentResolution || targetFps != currentFps) {
+                suppressQuickChipCallbacks = true
+                checkQuickResolutionChip(targetRes)
+                checkQuickFpsChip(targetFps)
+                suppressQuickChipCallbacks = false
+                applyResolutionAndFps(targetRes, targetFps, sendToHost = true, persistDefaults = false)
+            }
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val main = requireActivity() as MainActivity
         val cfg = main.activeConfig
-        val (nativeW, nativeH, nativeHz) = getNativeDisplayMode()
+        val (nativeW, nativeH) = getNativeDisplayMode()
         conn.videoDecoder.attachSurface(holder.surface, nativeW, nativeH)
-
         conn.sendStreamEnable(true)
-        conn.setViewOnly(false)
-        conn.sendPreserveCursor(if (::switchPreserveCursor.isInitialized) switchPreserveCursor.isChecked else settings.preserveHostCursor)
-        if (cfg.superScreen) {
-            val (sw, sh, _) = getScaledSecondaryMode()
-            conn.setSuperScreen(sw, sh, nativeHz, true, settings.migrateWindowsOnExtended)
-            conn.setEncoder(sw, sh, cfg.fps, cfg.bitrateKbps, cfg.codec)
-        } else {
-            conn.setSuperScreen(0, 0, 0, false, false)
-            conn.setEncoder(0, 0, cfg.fps, cfg.bitrateKbps, cfg.codec)
+        if (privacyScreenOn) {
+            conn.sendPrivacyScreen(true)
         }
+        conn.setViewOnly(false)
+        conn.sendPreserveCursor(false)
+        conn.setAutoLockOnDisconnect(settings.autoLockOnDisconnect)
+        syncClientCursorMode()
+        conn.setEncoder(cfg.width, cfg.height, cfg.fps, cfg.bitrateKbps, cfg.codec)
+        conn.requestKeyframe()
+        conn.queryHostDisplay()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -673,9 +1083,14 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
         // External Bluetooth/USB Mouse direct passthrough
         if (settings.autoConnectPeripherals && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+            if (!hasExternalMouse) {
+                hasExternalMouse = true
+                applyTouchModeUi()
+                syncClientCursorMode()
+            }
+            updatePointerCaptureState()
             cursorX = nx
             cursorY = ny
-            virtualCursorView.setCursorPosition(nx, ny)
             conn.sendMouseMove(nx, ny)
             syncExternalMouseButtons(event.buttonState)
             return true
@@ -695,33 +1110,106 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             return true
         }
 
-        if (isVirtualMouseMode) {
+        if (touchMode == "trackpad") {
             return handleVirtualMouseTouch(event, w, h)
         }
+        if (touchMode == "mouse_map") {
+            return handleMouseMapTouch(event, w, h, nx, ny)
+        }
 
-        // Direct Touch Gesture Mode (Native Windows Touch hides cursor during touch & restores on physical mouse; 2-Finger Slide=Scroll from midpoint)
+        // Direct Touch Mode: Windows native touch injection (hides Windows cursor while touching)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
+                virtualCursorView.visibility = View.GONE
+                multiTouchActive = false
+                twoFingerMoved = false
+                movedBeyondSlop = false
+                longPressFired = false
                 downTouchX = event.x
                 downTouchY = event.y
                 downNormX = nx
                 downNormY = ny
-                movedBeyondSlop = false
-                leftDragActive = false
-                longPressFired = false
-                multiTouchActive = false
-                twoFingerMoved = false
-                nativeTouchActive = true
-                conn.sendTouch(listOf(TouchPointer(0, "down", nx, ny)))
+                activeTouchPointerId = event.getPointerId(0)
+                conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "down", nx, ny)))
                 mainHandler.postDelayed(longPressRunnable, 420L)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (nativeTouchActive) {
-                    conn.sendTouch(listOf(TouchPointer(0, "cancel", nx, ny)))
-                    nativeTouchActive = false
+                if (!multiTouchActive && !longPressFired) {
+                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "cancel", nx, ny)))
                 }
+                multiTouchActive = true
+                twoFingerMoved = false
+                if (event.pointerCount >= 2) {
+                    lastTwoFingerX = (event.getX(0) + event.getX(1)) / 2f
+                    lastTwoFingerY = (event.getY(0) + event.getY(1)) / 2f
+                    scrollOriginNormX = (lastTwoFingerX / w).coerceIn(0f, 1f)
+                    scrollOriginNormY = (lastTwoFingerY / h).coerceIn(0f, 1f)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2) {
+                    val avgX = (event.getX(0) + event.getX(1)) / 2f
+                    val avgY = (event.getY(0) + event.getY(1)) / 2f
+                    if (hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > 6f) {
+                        twoFingerMoved = true
+                    }
+                    val dx = ((avgX - lastTwoFingerX) * 2.2f).roundToInt()
+                    val dy = ((avgY - lastTwoFingerY) * 2.8f).roundToInt()
+                    if (dx != 0 || dy != 0) {
+                        conn.sendMouseWheel(dx, dy, scrollOriginNormX, scrollOriginNormY)
+                        lastTwoFingerX = avgX
+                        lastTwoFingerY = avgY
+                    }
+                } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
+                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                        movedBeyondSlop = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "move", nx, ny)))
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.pointerCount == 2 && multiTouchActive && !twoFingerMoved) {
+                    conn.sendMouseClick(scrollOriginNormX, scrollOriginNormY, "right")
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (!multiTouchActive && !longPressFired) {
+                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "up", nx, ny)))
+                }
+                multiTouchActive = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (!multiTouchActive && !longPressFired) {
+                    conn.sendTouch(listOf(TouchPointer(event.getPointerId(0), "cancel", nx, ny)))
+                }
+                multiTouchActive = false
+            }
+        }
+        return true
+    }
+
+    private fun handleMouseMapTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                multiTouchActive = false
+                twoFingerMoved = false
+                movedBeyondSlop = false
+                longPressFired = false
+                leftDragActive = false
+                downTouchX = event.x
+                downTouchY = event.y
+                downNormX = nx
+                downNormY = ny
+                mainHandler.postDelayed(longPressRunnable, 420L)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                mainHandler.removeCallbacks(longPressRunnable)
                 if (leftDragActive) {
                     conn.sendMouseButton("left", false, nx, ny)
                     leftDragActive = false
@@ -753,9 +1241,13 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                     if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
                         movedBeyondSlop = true
                         mainHandler.removeCallbacks(longPressRunnable)
+                        leftDragActive = true
+                        conn.sendMouseButton("left", true, downNormX, downNormY)
                     }
-                    if (nativeTouchActive) {
-                        conn.sendTouch(listOf(TouchPointer(0, "move", nx, ny)))
+                    if (leftDragActive) {
+                        cursorX = nx
+                        cursorY = ny
+                        conn.sendMouseMove(nx, ny)
                     }
                 }
             }
@@ -766,10 +1258,13 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (nativeTouchActive) {
-                    val act = if (event.actionMasked == MotionEvent.ACTION_UP && !multiTouchActive && !longPressFired) "up" else "cancel"
-                    conn.sendTouch(listOf(TouchPointer(0, act, nx, ny)))
-                    nativeTouchActive = false
+                if (leftDragActive) {
+                    conn.sendMouseButton("left", false, nx, ny)
+                    leftDragActive = false
+                } else if (event.actionMasked == MotionEvent.ACTION_UP &&
+                    !multiTouchActive && !longPressFired && !movedBeyondSlop
+                ) {
+                    conn.sendMouseClick(nx, ny, "left")
                 }
                 multiTouchActive = false
             }
@@ -778,7 +1273,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     }
 
     private fun handleVirtualMouseTouch(event: MotionEvent, w: Float, h: Float): Boolean {
-        val preserveCursor = if (::switchPreserveCursor.isInitialized) switchPreserveCursor.isChecked else true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
@@ -793,7 +1287,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 val now = System.currentTimeMillis()
                 if (now - lastTapUpTimeMs < 260L) {
                     doubleTapDragActive = true
-                    conn.sendMouseButton("left", true, cursorX, cursorY)
+                    conn.sendMouseButton("left", true)
                 } else {
                     doubleTapDragActive = false
                     mainHandler.postDelayed(longPressRunnable, 420L)
@@ -820,7 +1314,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                     val dx = ((avgX - lastTwoFingerX) * 2.2f).roundToInt()
                     val dy = ((avgY - lastTwoFingerY) * 2.8f).roundToInt()
                     if (dx != 0 || dy != 0) {
-                        conn.sendMouseWheel(dx, dy, scrollOriginNormX, scrollOriginNormY)
+                        conn.sendMouseWheel(dx, dy)
                         lastTwoFingerX = avgX
                         lastTwoFingerY = avgY
                     }
@@ -829,33 +1323,29 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                         movedBeyondSlop = true
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    val dx = (event.x - lastTouchX) / w
-                    val dy = (event.y - lastTouchY) / h
-                    cursorX = (cursorX + dx * 1.4f).coerceIn(0f, 1f)
-                    cursorY = (cursorY + dy * 1.4f).coerceIn(0f, 1f)
-                    virtualCursorView.setCursorPosition(cursorX, cursorY)
-                    if (vMouseLeftHeld || doubleTapDragActive || !preserveCursor) {
-                        conn.sendMouseMove(cursorX, cursorY)
-                    }
+                    val sens = settings.mouseSensitivity.coerceIn(0.5f, 3.0f)
+                    val rawDx = (event.x - lastTouchX) * 1.4f * sens
+                    val rawDy = (event.y - lastTouchY) * 1.4f * sens
+                    sendRelativeMouseDelta(rawDx, rawDy)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount == 2 && multiTouchActive && !twoFingerMoved) {
-                    conn.sendMouseClick(cursorX, cursorY, "right")
+                    clickAtCurrentCursor("right")
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
                 if (doubleTapDragActive) {
-                    conn.sendMouseButton("left", false, cursorX, cursorY)
+                    conn.sendMouseButton("left", false)
                     doubleTapDragActive = false
                     lastTapUpTimeMs = 0L
                 } else if (event.actionMasked == MotionEvent.ACTION_UP &&
                     !multiTouchActive && !longPressFired && !movedBeyondSlop
                 ) {
-                    conn.sendMouseClick(cursorX, cursorY, "left")
+                    clickAtCurrentCursor("left")
                     lastTapUpTimeMs = System.currentTimeMillis()
                 }
                 multiTouchActive = false
@@ -904,7 +1394,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     cursorX = nx
                     cursorY = ny
-                    virtualCursorView.setCursorPosition(nx, ny)
                     conn.sendMouseMove(nx, ny)
                     return true
                 }
@@ -958,7 +1447,20 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         viewLifecycleOwner.lifecycleScope.launch {
             conn.stats.collectLatest { st ->
                 if (st != null) {
-                    tvStreamStats.text = "${st.fps} FPS | ${st.rttMs}ms | ${st.codec.uppercase()}"
+                    val shortPath = when (st.path) {
+                        ConnectionPath.DIRECT_LAN -> "LAN"
+                        ConnectionPath.DIRECT_IPV6 -> "IPv6"
+                        ConnectionPath.RELAY_HUB -> "Relay"
+                        ConnectionPath.NONE -> "--"
+                    }
+                    tvStreamStats.text = "${st.fps} FPS | ${st.rttMs}ms | $shortPath | ${st.codec.uppercase()}"
+                    val colorRes = when {
+                        st.rttMs < 40L -> R.color.xb_success
+                        st.rttMs <= 100L -> R.color.xb_warning
+                        else -> R.color.xb_error
+                    }
+                    tvStreamStats.setTextColor(requireContext().getColor(colorRes))
+                    updateNetworkGating(st.path, st.rttMs)
                 }
             }
         }
@@ -983,34 +1485,49 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
         }
         viewLifecycleOwner.lifecycleScope.launch {
+            conn.hostLocked.collectLatest { locked ->
+                updateLockStateUi(locked)
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            conn.hostDisplayState.collectLatest { st ->
+                if (st != null) {
+                    renderHostDisplayState(st)
+                }
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
             conn.connectionState.collectLatest { state ->
                 when (state) {
                     ConnectionState.CONNECTED -> {
-                        if (reconnectAttempt > 0) {
-                            reconnectAttempt = 0
+                        if (wasReconnecting) {
+                            wasReconnecting = false
                             val cfg = main.activeConfig
-                            val (_, _, nativeHz) = getNativeDisplayMode()
                             conn.sendStreamEnable(true)
-                            conn.setViewOnly(false)
-                            conn.sendPreserveCursor(if (::switchPreserveCursor.isInitialized) switchPreserveCursor.isChecked else settings.preserveHostCursor)
-                            if (cfg.superScreen) {
-                                val (sw, sh, _) = getScaledSecondaryMode()
-                                conn.setSuperScreen(sw, sh, nativeHz, true, settings.migrateWindowsOnExtended)
-                                conn.setEncoder(sw, sh, cfg.fps, cfg.bitrateKbps, cfg.codec)
-                            } else {
-                                conn.setSuperScreen(0, 0, 0, false, false)
-                                conn.setEncoder(0, 0, cfg.fps, cfg.bitrateKbps, cfg.codec)
+                            if (privacyScreenOn) {
+                                conn.sendPrivacyScreen(true)
                             }
+                            conn.setViewOnly(false)
+                            conn.sendPreserveCursor(false)
+                            conn.setAutoLockOnDisconnect(settings.autoLockOnDisconnect)
+                            syncClientCursorMode()
+                            conn.setEncoder(cfg.width, cfg.height, cfg.fps, cfg.bitrateKbps, cfg.codec)
+                            conn.requestKeyframe()
+                            conn.queryHostDisplay()
                         }
                     }
-                    ConnectionState.ERROR, ConnectionState.DISCONNECTED -> {
-                        if (!userExiting && reconnectAttempt < 3) {
-                            reconnectAttempt++
-                            tvStreamStats.text = "断线重连中 ($reconnectAttempt/3)..."
-                            delay(2000L)
-                            if (!userExiting && isAdded) {
-                                conn.connect(main.activeConfig)
-                            }
+                    ConnectionState.CONNECTING, ConnectionState.AUTHENTICATING -> {
+                        if (!userExiting) {
+                            wasReconnecting = true
+                            tvStreamStats.text = "自动重连中..."
+                            tvStreamStats.setTextColor(requireContext().getColor(R.color.xb_warning))
+                        }
+                    }
+                    ConnectionState.ERROR -> {
+                        if (!userExiting) {
+                            wasReconnecting = true
+                            tvStreamStats.text = "连接断开"
+                            tvStreamStats.setTextColor(requireContext().getColor(R.color.xb_error))
                         }
                     }
                     else -> {}
@@ -1019,19 +1536,69 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
+    private fun showUnlockPasswordDialog(sendImmediately: Boolean) {
+        val ctx = requireContext()
+        val pad = (18 * resources.displayMetrics.density).roundToInt()
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val etPw = EditText(ctx).apply {
+            hint = "输入开机 PIN/密码（无密码请直接留空）"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(settings.unlockPassword)
+            setSelection(text.length)
+        }
+        val cbSave = android.widget.CheckBox(ctx).apply {
+            text = "保存设置以便下次一键解锁"
+            isChecked = true
+        }
+        container.addView(etPw)
+        container.addView(cbSave)
+
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle(if (sendImmediately) "输入解锁密码" else "设置一键解锁密码")
+            .setView(container)
+            .setPositiveButton(if (sendImmediately) "解锁" else "保存") { _, _ ->
+                val pw = etPw.text.toString()
+                if (cbSave.isChecked) {
+                    settings = settings.copy(unlockConfigured = true, unlockPassword = pw)
+                    AppSettingsStore(ctx).save(settings)
+                }
+                if (sendImmediately || isHostLocked) {
+                    conn.sendUnlockHost(pw)
+                    drawerLayout.closeDrawer(GravityCompat.END)
+                    showUnlockHintBanner()
+                } else {
+                    Toast.makeText(ctx, if (pw.isEmpty()) "已保存为无密码一键解锁" else "解锁密码已保存", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("清除设置") { _, _ ->
+                settings = settings.copy(unlockConfigured = false, unlockPassword = "")
+                AppSettingsStore(ctx).save(settings)
+                Toast.makeText(ctx, "已清除一键解锁设置", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     override fun onDestroyView() {
         mainHandler.removeCallbacks(autoHidePillRunnable)
         mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(hideUnlockBannerRunnable)
+        if (::surfaceView.isInitialized && surfaceView.hasPointerCapture()) {
+            surfaceView.releasePointerCapture()
+        }
         inputManager?.unregisterInputDeviceListener(this)
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
-        conn.setSuperScreen(0, 0, 0, false, false)
-        conn.sendPrivacyScreen(false)
+        if (privacyScreenOn) {
+            privacyScreenOn = false
+            conn.sendPrivacyScreen(false)
+        }
         conn.setMuteHost(false)
+        conn.restoreHostDisplay()
         conn.sendStreamEnable(false)
         super.onDestroyView()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        if (autoLockOnDisconnect) {
-            conn.sendHostAction("lock")
-        }
     }
 }

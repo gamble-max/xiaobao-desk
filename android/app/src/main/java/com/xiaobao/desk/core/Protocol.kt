@@ -87,15 +87,47 @@ data class ConnectionConfig(
     val totpCode: String = "",
     val directHostOverride: String = "",
     val directPort: Int = 21118,
-    val width: Int = 1920,
-    val height: Int = 1080,
-    val fps: Int = 60,
-    val bitrateKbps: Int = 12000,
-    val codec: String = "hevc",
+    val width: Int = 1280,
+    val height: Int = 720,
+    val fps: Int = 30,
+    val bitrateKbps: Int = 6000,
+    val codec: String = "h264",
     val superScreen: Boolean = false,
     val migrateWindows: Boolean = true,
-    val startStreamOnConnect: Boolean = true
+    val startStreamOnConnect: Boolean = true,
+    val allowRelay: Boolean = false
 )
+
+data class CursorShapeState(
+    val visible: Boolean = true,
+    val w: Int = 0,
+    val h: Int = 0,
+    val hotX: Int = 0,
+    val hotY: Int = 0,
+    val bitmap: android.graphics.Bitmap? = null
+)
+
+fun normalizeResolutionTier(tier: String): String = when (tier.trim().lowercase()) {
+    "480p" -> "480p"
+    "720p" -> "720p"
+    "1080p" -> "1080p"
+    "2k", "1440p" -> "2k"
+    else -> "720p"
+}
+
+fun resolutionTierDimensions(tier: String): Pair<Int, Int> = when (normalizeResolutionTier(tier)) {
+    "480p" -> 854 to 480
+    "720p" -> 1280 to 720
+    "2k" -> 2560 to 1440
+    else -> 1920 to 1080
+}
+
+fun normalizeTouchMode(mode: String): String = when (mode.trim().lowercase()) {
+    "mouse_map" -> "mouse_map"
+    "native_touch" -> "native_touch"
+    "trackpad" -> "trackpad"
+    else -> "native_touch"
+}
 
 data class TouchPointer(
     val id: Int,

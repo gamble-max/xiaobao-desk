@@ -20,6 +20,7 @@ import (
 	"github.com/xiaobaodesk/win-host/internal/protocol"
 	"github.com/xiaobaodesk/win-host/internal/security"
 	"github.com/xiaobaodesk/win-host/internal/session"
+	"github.com/xiaobaodesk/win-host/internal/upnp"
 )
 
 func main() {
@@ -86,16 +87,10 @@ func main() {
 		go sup.Run(ctx)
 	}
 
-	if !*noHub && cfg.HubAddr != "" {
-		hc := hubclient.New(cfg, fp, func(conn net.Conn, fc *protocol.FrameConn, bind protocol.RelayBindMsg) {
-			session.HandleConnection(conn, fc, cfg, sup, "relay:"+bind.SessionID)
-		})
-		go hc.Run(ctx)
-	}
-
 	tlsCfg := security.NewServerTLSConfig(cert)
-	ln := p2p.NewListener(cfg.ListenAddr, tlsCfg, func(conn net.Conn, fc *protocol.FrameConn) {
-		session.HandleConnection(conn, fc, cfg, sup, "p2p:"+conn.RemoteAddr().String())
+	var ln *p2p.Listener
+	ln = p2p.NewListener(cfg.ListenAddr, tlsCfg, func(conn net.Conn, fc *protocol.FrameConn) {
+		session.HandleConnection(conn, fc, cfg, sup, ln, "p2p:"+conn.RemoteAddr().String())
 	})
 	hostName, _ := os.Hostname()
 	if hostName == "" {
@@ -108,6 +103,17 @@ func main() {
 		}
 	}
 	ln.SetAnnounceInfo(cfg.HostID, hostName, listenPort, fp)
+	upnp.StartAutoMapper(ctx, listenPort)
+
+	if !*noHub && cfg.HubAddr != "" {
+		hc := hubclient.New(cfg, fp, func(conn net.Conn, fc *protocol.FrameConn, bind protocol.RelayBindMsg) {
+			session.HandleConnection(conn, fc, cfg, sup, ln, "relay:"+bind.SessionID)
+		})
+		hc.SetDirectPunchHandler(tlsCfg, func(conn net.Conn, fc *protocol.FrameConn, remote string) {
+			session.HandleConnection(conn, fc, cfg, sup, ln, "p2p-punch:"+remote)
+		})
+		go hc.Run(ctx)
+	}
 
 	log.Printf("[xb-host] starting (host_id=%s, listen=%s, cert_sha256=%s)", cfg.HostID, cfg.ListenAddr, fp)
 	if err := ln.Serve(ctx); err != nil {

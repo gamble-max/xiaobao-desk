@@ -141,3 +141,109 @@ func TestSessionLeaseTracking(t *testing.T) {
 		t.Fatalf("expected 0 active sessions after lease2 release")
 	}
 }
+
+func TestPrioritySenderAndAntiBufferbloat(t *testing.T) {
+	sup := NewSupervisor("xb-media-core.exe")
+
+	// Mock media-core connection so we can observe IDR requests.
+	mediaSrv, mediaCli := net.Pipe()
+	defer mediaSrv.Close()
+	defer mediaCli.Close()
+	mediaFC := protocol.NewFrameConn(mediaSrv)
+	mediaReaderFC := protocol.NewFrameConn(mediaCli)
+
+	sup.mu.Lock()
+	sup.conn = mediaFC
+	sup.mu.Unlock()
+
+	idrCount := 0
+	idrCh := make(chan struct{}, 10)
+	go func() {
+		for {
+			f, err := mediaReaderFC.ReadFrame()
+			if err != nil {
+				return
+			}
+			if f.Channel == protocol.ChannelCTRL {
+				idrCh <- struct{}{}
+			}
+		}
+	}()
+
+	// Mock client sink with a pipe so we can control read pacing.
+	cliSrv, cliPeer := net.Pipe()
+	defer cliSrv.Close()
+	defer cliPeer.Close()
+	sinkFC := protocol.NewFrameConn(cliSrv)
+	peerFC := protocol.NewFrameConn(cliPeer)
+
+	sup.SetClientSink(sinkFC)
+	defer sup.SetClientSink(nil)
+
+	// Build video payloads: [8B pts][1B flags][body]
+	makeVideo := func(id byte, flags byte) []byte {
+		b := make([]byte, 10)
+		b[8] = flags
+		b[9] = id
+		return b
+	}
+
+	// Fill videoCh (cap 32) + trigger overflow while reader hasn't read yet.
+	// Send 36 non-config P-frames rapidly; stale queued P-frames must be dropped and IDR requested once.
+	for i := byte(1); i <= 36; i++ {
+		sup.forwardFromMedia(protocol.Frame{Channel: protocol.ChannelVIDEO, Payload: makeVideo(i, 0x00)})
+		time.Sleep(1 * time.Millisecond)
+	}
+	// Also send a high-priority AUDIO frame.
+	sup.forwardFromMedia(protocol.Frame{Channel: protocol.ChannelAUDIO, Payload: []byte("audio-1")})
+
+	// Read frames from peer: first frame may be video #1 (already in WriteFrame before audio arrived),
+	// then AUDIO must be drained before remaining video frames!
+	var gotAudio bool
+	var videoIDs []byte
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 8; i++ {
+		if gotAudio && len(videoIDs) > 0 && videoIDs[len(videoIDs)-1] == 36 {
+			break
+		}
+		doneRead := make(chan protocol.Frame, 1)
+		go func() {
+			if f, err := peerFC.ReadFrame(); err == nil {
+				doneRead <- f
+			}
+		}()
+		select {
+		case f := <-doneRead:
+			if f.Channel == protocol.ChannelAUDIO {
+				gotAudio = true
+			} else if f.Channel == protocol.ChannelVIDEO && len(f.Payload) >= 10 {
+				videoIDs = append(videoIDs, f.Payload[9])
+			}
+		case <-deadline:
+			goto doneReading
+		}
+	}
+doneReading:
+	if !gotAudio {
+		t.Fatalf("expected AUDIO priority frame to be delivered")
+	}
+	if len(videoIDs) == 0 || videoIDs[len(videoIDs)-1] != 36 {
+		t.Fatalf("expected latest video frame 36 to be delivered, got %v", videoIDs)
+	}
+
+	// Verify IDR was requested and throttled to 1 within 400ms.
+	select {
+	case <-idrCh:
+		idrCount++
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected at least 1 IDR request on videoCh overflow")
+	}
+	select {
+	case <-idrCh:
+		idrCount++
+	case <-time.After(100 * time.Millisecond):
+	}
+	if idrCount != 1 {
+		t.Fatalf("expected IDR request throttled to 1 within 400ms, got %d", idrCount)
+	}
+}

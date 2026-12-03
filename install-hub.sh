@@ -27,6 +27,7 @@ INSTALL_DIR="/opt/xiaobao-desk"
 CONF_DIR="/etc/xiaobao-desk"
 CONF_FILE="$CONF_DIR/hub.json"
 BIN_PATH="$INSTALL_DIR/xb-hub"
+PORT="${XB_HUB_PORT:-21116}"
 DOWNLOAD_URL="https://github.com/gamble-max/xiaobao-desk/releases/latest/download/$BIN_NAME"
 
 echo "[1/4] 正在下载 $BIN_NAME ..."
@@ -35,27 +36,33 @@ curl -fsSL -L "$DOWNLOAD_URL" -o "$BIN_PATH.tmp"
 mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 chmod +x "$BIN_PATH"
 
-echo "[2/4] 初始化配置与 TLS 1.3 证书指纹..."
+echo "[2/4] 初始化配置 (端口 $PORT) 与 TLS 1.3 证书指纹..."
 if [ -n "${XB_HUB_DNS_NAME:-}" ]; then
   XB_HUB_DNS_NAME="$XB_HUB_DNS_NAME" "$BIN_PATH" --init-config --config "$CONF_FILE" >/dev/null
 else
   "$BIN_PATH" --init-config --config "$CONF_FILE" >/dev/null
 fi
+sed -i "s/\"listen_addr\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"listen_addr\": \":$PORT\"/" "$CONF_FILE"
 chmod 700 "$CONF_DIR"
 chmod 600 "$CONF_FILE"
 if [ -f "$CONF_DIR/hub-key.pem" ]; then
   chmod 600 "$CONF_DIR/hub-key.pem"
 fi
 
-echo "[3/4] 配置防火墙端口 (TCP/UDP 21116) 与 systemd 服务..."
+echo "[3/4] 配置防火墙端口 (TCP/UDP $PORT)、低延迟内核调优与 systemd 服务..."
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  ufw allow 21116/tcp >/dev/null || true
-  ufw allow 21116/udp >/dev/null || true
+  ufw allow "$PORT/tcp" >/dev/null || true
+  ufw allow "$PORT/udp" >/dev/null || true
 elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-  firewall-cmd --permanent --add-port=21116/tcp >/dev/null || true
-  firewall-cmd --permanent --add-port=21116/udp >/dev/null || true
+  firewall-cmd --permanent --add-port="$PORT/tcp" >/dev/null || true
+  firewall-cmd --permanent --add-port="$PORT/udp" >/dev/null || true
   firewall-cmd --reload >/dev/null || true
 fi
+
+cat >/etc/sysctl.d/99-xiaobaodesk.conf <<EOF
+net.ipv4.tcp_notsent_lowat = 32768
+EOF
+sysctl -p /etc/sysctl.d/99-xiaobaodesk.conf >/dev/null 2>&1 || true
 
 cat >/etc/systemd/system/xb-hub.service <<EOF
 [Unit]
@@ -90,13 +97,13 @@ if [ -z "$PUBLIC_IP" ]; then
 fi
 
 if echo "$PUBLIC_IP" | grep -q ":"; then
-  ADDR="[$PUBLIC_IP]:21116"
+  ADDR="[$PUBLIC_IP]:$PORT"
 else
-  ADDR="$PUBLIC_IP:21116"
+  ADDR="$PUBLIC_IP:$PORT"
 fi
 
 if [ -n "${XB_HUB_DNS_NAME:-}" ]; then
-  ADDR="$XB_HUB_DNS_NAME:21116"
+  ADDR="$XB_HUB_DNS_NAME:$PORT"
 fi
 
 JSON_STR=$(printf '{"addr":"%s","fp":"%s","secret":"%s"}' "$ADDR" "$FP" "$SECRET")

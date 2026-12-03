@@ -3,6 +3,7 @@ package com.xiaobao.desk.ui
 import android.content.Context
 import android.util.Base64
 import com.xiaobao.desk.core.XbConnectionManager
+import com.xiaobao.desk.core.normalizeResolutionTier
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -11,27 +12,33 @@ data class ConnectionProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val hubAddress: String = "",
+    val directAddress: String = "",
     val hostId: String = "default-host",
     val certFingerprint: String,
+    val hostCertFingerprint: String = "",
     val password: String = "",
     val hubSecret: String = "",
     val superScreen: Boolean = false,
-    val fps: Int = 120,
-    val codec: String = "hevc",
-    val bitrateMbps: Int = 12
+    val resolution: String = "720p",
+    val fps: Int = 30,
+    val codec: String = "h264",
+    val bitrateMbps: Int = 6
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("hubAddress", hubAddress)
+        put("directAddress", directAddress)
         put("hostId", hostId)
         put("certFingerprint", certFingerprint)
+        put("hostCertFingerprint", hostCertFingerprint)
         put("password", password)
         put("hubSecret", hubSecret)
         put("superScreen", superScreen)
-        put("fps", fps)
+        put("resolution", normalizeResolutionTier(resolution))
+        put("fps", fps.coerceIn(30, 200))
         put("codec", codec)
-        put("bitrateMbps", bitrateMbps)
+        put("bitrateMbps", bitrateMbps.coerceIn(2, 32))
     }
 
     companion object {
@@ -66,32 +73,46 @@ data class ConnectionProfile(
             }
             val obj = JSONObject(rawJson)
             val hubAddress = obj.optString("hubAddress", obj.optString("serverAddress", "")).trim()
-            require(hubAddress.isNotEmpty()) { "缺少必填字段 hubAddress" }
-            val parsedEndpoint = XbConnectionManager.parseHostPort(hubAddress, 21116)
-            require(parsedEndpoint != null && parsedEndpoint.first.isNotBlank() && parsedEndpoint.second in 1..65535) {
-                "服务端地址格式无效: $hubAddress"
+            val directAddress = obj.optString("directAddress", "").trim()
+            require(hubAddress.isNotEmpty() || directAddress.isNotEmpty()) { "缺少 hubAddress 或 directAddress" }
+            if (hubAddress.isNotEmpty()) {
+                val parsedEndpoint = XbConnectionManager.parseHostPort(hubAddress, 21116)
+                require(parsedEndpoint != null && parsedEndpoint.first.isNotBlank() && parsedEndpoint.second in 1..65535) {
+                    "服务端地址格式无效: $hubAddress"
+                }
+            }
+            if (directAddress.isNotEmpty()) {
+                val firstToken = directAddress.split(',', ';', ' ').firstOrNull { it.isNotBlank() }.orEmpty()
+                val parsedDirect = XbConnectionManager.parseHostPort(firstToken, 21118)
+                require(parsedDirect != null && parsedDirect.first.isNotBlank() && parsedDirect.second in 1..65535) {
+                    "直连地址格式无效: $directAddress"
+                }
             }
 
             val normalizedFp = normalizeFingerprint(obj.optString("certFingerprint", ""))
-            require(normalizedFp.matches(SHA256_HEX_REGEX)) {
+            val normalizedHostFp = normalizeFingerprint(obj.optString("hostCertFingerprint", ""))
+            require(normalizedFp.matches(SHA256_HEX_REGEX) || normalizedHostFp.matches(SHA256_HEX_REGEX)) {
                 "证书指纹 (certFingerprint) 格式无效，需为 64 位十六进制 SHA-256"
             }
 
-            val rawCodec = obj.optString("codec", "hevc").trim().lowercase()
-            val validCodec = if (rawCodec == "h264") "h264" else "hevc"
+            val rawCodec = obj.optString("codec", "h264").trim().lowercase()
+            val validCodec = if (rawCodec == "hevc") "hevc" else "h264"
 
             return ConnectionProfile(
                 id = obj.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() },
                 name = obj.optString("name", "My PC").trim().ifEmpty { "My PC" },
                 hubAddress = hubAddress,
+                directAddress = directAddress,
                 hostId = obj.optString("hostId", "default-host").trim().ifEmpty { "default-host" },
-                certFingerprint = normalizedFp,
+                certFingerprint = normalizedFp.ifEmpty { normalizedHostFp },
+                hostCertFingerprint = normalizedHostFp,
                 password = obj.optString("password", ""),
                 hubSecret = obj.optString("hubSecret", ""),
-                superScreen = obj.optBoolean("superScreen", false),
-                fps = obj.optInt("fps", 60).coerceIn(30, 144),
+                superScreen = false,
+                resolution = normalizeResolutionTier(obj.optString("resolution", "720p")),
+                fps = obj.optInt("fps", 30).coerceIn(30, 200),
                 codec = validCodec,
-                bitrateMbps = obj.optInt("bitrateMbps", 12).coerceIn(2, 50)
+                bitrateMbps = obj.optInt("bitrateMbps", 6).coerceIn(2, 32)
             )
         }
 
@@ -99,14 +120,17 @@ data class ConnectionProfile(
             id = obj.optString("id", UUID.randomUUID().toString()),
             name = obj.optString("name", "My PC"),
             hubAddress = obj.optString("hubAddress", obj.optString("serverAddress", "")),
+            directAddress = obj.optString("directAddress", ""),
             hostId = obj.optString("hostId", "default-host").ifEmpty { "default-host" },
             certFingerprint = obj.optString("certFingerprint", ""),
+            hostCertFingerprint = obj.optString("hostCertFingerprint", ""),
             password = obj.optString("password", ""),
             hubSecret = obj.optString("hubSecret", ""),
-            superScreen = obj.optBoolean("superScreen", false),
-            fps = obj.optInt("fps", 120).coerceIn(30, 144),
-            codec = if (obj.optString("codec", "hevc").lowercase() == "h264") "h264" else "hevc",
-            bitrateMbps = obj.optInt("bitrateMbps", 12).coerceIn(2, 50)
+            superScreen = false,
+            resolution = normalizeResolutionTier(obj.optString("resolution", "720p")),
+            fps = obj.optInt("fps", 30).coerceIn(30, 200),
+            codec = if (obj.optString("codec", "h264").lowercase() == "hevc") "hevc" else "h264",
+            bitrateMbps = obj.optInt("bitrateMbps", 6).coerceIn(2, 32)
         )
     }
 }
@@ -135,7 +159,11 @@ class ConnectionProfileStore(context: Context) {
 
     fun upsert(profile: ConnectionProfile): List<ConnectionProfile> {
         val list = loadAll()
-        val idx = list.indexOfFirst { it.id == profile.id || it.name == profile.name }
+        val idx = list.indexOfFirst {
+            it.id == profile.id ||
+                it.name == profile.name ||
+                (profile.hostId.isNotBlank() && it.hostId == profile.hostId)
+        }
         if (idx >= 0) {
             list[idx] = profile
         } else {

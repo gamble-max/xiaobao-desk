@@ -28,22 +28,13 @@
 namespace {
 
 std::atomic<bool> g_quit{false};
-std::atomic<xb::PrivacyScreen*> g_privacy_screen{nullptr};
 
 BOOL WINAPI console_ctrl_handler(DWORD) {
     g_quit.store(true);
-    if (auto* ps = g_privacy_screen.load()) {
-        ps->SetEnabled(false);
-    }
-    xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
     return TRUE;
 }
 
 LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS*) {
-    if (auto* ps = g_privacy_screen.load()) {
-        ps->SetEnabled(false);
-    }
-    xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -116,13 +107,111 @@ bool write_clipboard_utf8(const std::string& utf8) {
     return true;
 }
 
+bool is_workstation_locked() {
+    HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!hDesk) {
+        return true;
+    }
+    wchar_t deskName[128] = {};
+    DWORD needed = 0;
+    bool isDefault = GetUserObjectInformationW(hDesk, UOI_NAME, deskName, sizeof(deskName), &needed) &&
+                     (_wcsicmp(deskName, L"Default") == 0);
+    CloseDesktop(hDesk);
+    if (!isDefault) {
+        return true;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                wchar_t path[MAX_PATH] = {};
+                DWORD pathLen = MAX_PATH;
+                bool lockUi = false;
+                if (QueryFullProcessImageNameW(hProc, 0, path, &pathLen)) {
+                    const wchar_t* slash = wcsrchr(path, L'\\');
+                    const wchar_t* exe = slash ? (slash + 1) : path;
+                    if (_wcsicmp(exe, L"LockApp.exe") == 0 || _wcsicmp(exe, L"LogonUI.exe") == 0) {
+                        lockUi = true;
+                    }
+                }
+                CloseHandle(hProc);
+                if (lockUi) return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct EncoderConfig {
-    uint32_t width = 0;   // 0 = native desktop width
-    uint32_t height = 0;  // 0 = native desktop height
+    uint32_t width = 0;      // 0 = native desktop width
+    uint32_t height = 0;     // 0 = native desktop height
+    uint32_t req_width = 0;  // requested fit box width (0 = auto)
+    uint32_t req_height = 0; // requested fit box height (0 = auto)
     uint32_t fps = 60;
-    uint32_t bitrate_kbps = 8000;
+    uint32_t bitrate_kbps = 6000;
     xb::VideoCodec codec = xb::VideoCodec::H264;
 };
+
+std::string base64_encode(const uint8_t* data, size_t len) {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b0 = data[i];
+        uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+        uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+        uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+void cap_encode_dimensions(uint32_t src_w, uint32_t src_h, uint32_t& dst_w, uint32_t& dst_h) {
+    constexpr uint32_t kMaxEdge = 1920;
+    uint32_t w = (src_w > 0) ? (src_w & ~15u) : 1920;
+    uint32_t h = (src_h > 0) ? (src_h & ~15u) : 1088;
+    uint32_t max_edge = (w > h) ? w : h;
+    if (max_edge > kMaxEdge) {
+        double scale = static_cast<double>(kMaxEdge) / static_cast<double>(max_edge);
+        w = static_cast<uint32_t>(w * scale) & ~15u;
+        h = static_cast<uint32_t>(h * scale) & ~15u;
+    }
+    if (w < 640) w = 640;
+    if (h < 368) h = 368;
+    dst_w = w & ~15u;
+    dst_h = h & ~15u;
+}
+
+void fit_encode_dimensions(uint32_t src_w, uint32_t src_h, uint32_t req_w, uint32_t req_h,
+                           uint32_t& out_w, uint32_t& out_h) {
+    uint32_t sw = (src_w > 0) ? src_w : 1920;
+    uint32_t sh = (src_h > 0) ? src_h : 1080;
+    uint32_t w = sw;
+    uint32_t h = sh;
+    if (req_w > 0 && req_h > 0) {
+        double scale_w = static_cast<double>(req_w) / static_cast<double>(sw);
+        double scale_h = static_cast<double>(req_h) / static_cast<double>(sh);
+        double scale = (scale_w < scale_h) ? scale_w : scale_h;
+        if (scale > 1.0) scale = 1.0;
+        w = static_cast<uint32_t>(sw * scale + 0.5);
+        h = static_cast<uint32_t>(sh * scale + 0.5);
+    }
+    w &= ~15u;
+    h &= ~15u;
+    if (w < 480) w = 480;
+    if (w > 2560) w = 2560;
+    if (h < 272) h = 272;
+    if (h > 1600) h = 1600;
+    out_w = w & ~15u;
+    out_h = h & ~15u;
+}
 
 int run_selftest() {
     printf("=== XiaobaoDesk xb-media-core --selftest ===\n");
@@ -133,14 +222,14 @@ int run_selftest() {
     std::string err;
     bool dupl_ok = cap.Init(err);
     if (!dupl_ok) {
-        printf("[FAIL] DXGI Capture: %s\n", err.c_str());
+        printf("[FAIL] Capture Init: %s\n", err.c_str());
         all_ok = false;
     } else {
-        printf("[PASS] DXGI Capture: %ux%u on adapter \"%s\"\n",
-               cap.DesktopWidth(), cap.DesktopHeight(), cap.AdapterName().c_str());
+        printf("[PASS] Capture (%s): %ux%u on High-Perf GPU \"%s\"\n",
+               cap.CaptureBackendName(), cap.DesktopWidth(), cap.DesktopHeight(), cap.AdapterName().c_str());
     }
 
-    // Acquire at least 1 frame (or wait up to 500ms)
+    // Acquire at least 1 frame (or wait up to 500ms, allowing >= 300ms for first WGC frame)
     ID3D11Texture2D* bgra = nullptr;
     bool access_lost = false;
     if (dupl_ok) {
@@ -149,19 +238,21 @@ int run_selftest() {
             got = cap.AcquireFrame(50, &bgra, access_lost);
         }
         if (!bgra) {
-            printf("[WARN] DXGI AcquireFrame timed out (desktop completely static), continuing with synthetic/cached test\n");
+            printf("[WARN] %s AcquireFrame timed out (desktop completely static), continuing with synthetic/cached test\n",
+                   cap.CaptureBackendName());
         } else {
-            printf("[PASS] DXGI AcquireFrame: captured %ux%u BGRA frame\n", cap.DesktopWidth(), cap.DesktopHeight());
+            printf("[PASS] %s AcquireFrame: captured %ux%u BGRA frame\n",
+                   cap.CaptureBackendName(), cap.DesktopWidth(), cap.DesktopHeight());
         }
     }
 
-    uint32_t test_w = (cap.DesktopWidth() > 0) ? cap.DesktopWidth() : 1920;
-    uint32_t test_h = (cap.DesktopHeight() > 0) ? cap.DesktopHeight() : 1080;
-    // Ensure even dimensions
-    test_w &= ~1u;
-    test_h &= ~1u;
+    uint32_t test_w = 1920, test_h = 1080;
+    cap_encode_dimensions(cap.DesktopWidth(), cap.DesktopHeight(), test_w, test_h);
 
     ID3D11Texture2D* nv12 = nullptr;
+    if (bgra) {
+        bgra = cap.CompositeCursorGpu(bgra);
+    }
     if (bgra && cap.ConvertBgraToNv12(bgra, test_w, test_h, &nv12) && nv12) {
         printf("[PASS] D3D11 VideoProcessor: BGRA -> NV12 (%ux%u) succeeded\n", test_w, test_h);
     } else if (bgra) {
@@ -182,6 +273,9 @@ int run_selftest() {
                label, enc.EncoderName().c_str(),
                enc.IsHardware() ? "true" : "false",
                enc.UsesD3D11Input() ? "true" : "false");
+        if (!enc.IsHardware() && !enc.LastHwError().empty()) {
+            printf("       [INFO] HW MFT note: %s\n", enc.LastHwError().c_str());
+        }
 
         std::vector<xb::EncodedFrame> frames;
         bool enc_ok = false;
@@ -197,6 +291,12 @@ int run_selftest() {
         if (enc_ok && !frames.empty()) {
             printf("[PASS] MF %s Encode: produced %zu frame(s), first=%zu bytes, flags=0x%02X\n",
                    label, frames.size(), frames[0].annexb.size(), frames[0].flags);
+            if (!enc.UpdateBitrate(6000)) {
+                printf("[FAIL] MF %s UpdateBitrate failed\n", label);
+                all_ok = false;
+            } else {
+                printf("[PASS] MF %s UpdateBitrate(6000) succeeded in-place\n", label);
+            }
         } else if (enc_ok) {
             printf("[PASS] MF %s Encode: submitted frame (buffered)\n", label);
         } else {
@@ -219,114 +319,8 @@ int run_selftest() {
                aud.EndpointName().c_str(), aud.NativeSampleRate(), aud.NativeChannels());
     }
 
-    // 4. Test DisplayCtrl capture
-    xb::DisplayCtrl disp;
-    if (disp.CaptureOriginalMode()) {
-        printf("[PASS] DisplayCtrl: current mode %ux%u@%uHz\n",
-               disp.OriginalWidth(), disp.OriginalHeight(), disp.OriginalHz());
-    } else {
-        printf("[FAIL] DisplayCtrl: EnumDisplaySettingsExW failed\n");
-        all_ok = false;
-    }
-
     printf("=== Selftest %s ===\n", all_ok ? "PASSED" : "FAILED");
     return all_ok ? 0 : 1;
-}
-
-int run_test_vdd() {
-    printf("=== XiaobaoDesk xb-media-core --test-vdd ===\n");
-    DISPLAY_DEVICEW dd{};
-    dd.cb = sizeof(dd);
-    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
-        printf("[DEV %lu] %ls | %ls | flags=0x%08lX\n", i, dd.DeviceName, dd.DeviceString, dd.StateFlags);
-        if (wcsstr(dd.DeviceString, L"Virtual Display Driver") != nullptr) {
-            DEVMODEW dm{};
-            dm.dmSize = sizeof(dm);
-            BOOL ok0 = EnumDisplaySettingsExW(dd.DeviceName, 0, &dm, 0);
-            printf("  -> EnumDisplaySettingsExW(0)=%d (%lux%lu@%lu)\n", ok0, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
-        }
-        ZeroMemory(&dd, sizeof(dd));
-        dd.cb = sizeof(dd);
-    }
-    UINT32 np = 0, nm = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &np, &nm) == ERROR_SUCCESS && np > 0) {
-        std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
-        if (QueryDisplayConfig(QDC_ALL_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) == ERROR_SUCCESS) {
-            for (UINT32 i = 0; i < np; ++i) {
-                if (paths[i].targetInfo.targetAvailable) {
-                    DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
-                    tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-                    tname.header.size = sizeof(tname);
-                    tname.header.adapterId = paths[i].targetInfo.adapterId;
-                    tname.header.id = paths[i].targetInfo.id;
-                    DisplayConfigGetDeviceInfo(&tname.header);
-                    printf("[PATH %u] active=%d avail=%d srcId=%u tgtId=%u name=%ls\n",
-                           i, (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) ? 1 : 0,
-                           paths[i].targetInfo.targetAvailable ? 1 : 0,
-                           paths[i].sourceInfo.id, paths[i].targetInfo.id,
-                           tname.monitorFriendlyDeviceName);
-                }
-            }
-        }
-    }
-    xb::DisplayCtrl display_ctrl;
-    display_ctrl.CaptureOriginalMode();
-    xb::CaptureDxgi capture;
-    std::string err;
-    if (!capture.Init(err)) {
-        printf("[FAIL] CaptureDxgi::Init: %s\n", err.c_str());
-        return 1;
-    }
-    printf("[INFO] Initial output: %ux%u (%ls)\n", capture.DesktopWidth(), capture.DesktopHeight(),
-           capture.CurrentOutputDeviceName().c_str());
-
-    if (!display_ctrl.SetSuperScreen(2000, 900, 120, true, err)) {
-        printf("[FAIL] SetSuperScreen(true): %s\n", err.c_str());
-        return 1;
-    }
-    printf("[INFO] HasSecondaryDisplay=%s TargetDevice=%ls Modified=%s\n",
-           display_ctrl.HasSecondaryDisplay() ? "true" : "false",
-           display_ctrl.TargetDevice().c_str(),
-           display_ctrl.IsModified() ? "true" : "false");
-
-    int target_idx = -1;
-    if (display_ctrl.HasSecondaryDisplay()) {
-        for (int i = 0; i < 25; ++i) {
-            target_idx = capture.FindOutputIndexByDeviceName(display_ctrl.TargetDevice());
-            if (target_idx >= 0) break;
-            Sleep(100);
-        }
-        printf("[INFO] DXGI OutputCount=%u TargetIdx=%d\n", capture.OutputCount(), target_idx);
-        if (target_idx >= 0) {
-            if (capture.SetOutputIndex(static_cast<uint32_t>(target_idx), err)) {
-                printf("[PASS] Switched DXGI capture to %ls: %ux%u\n",
-                       capture.CurrentOutputDeviceName().c_str(),
-                       capture.DesktopWidth(), capture.DesktopHeight());
-                xb::EncoderMf enc;
-                uint32_t ew = capture.DesktopWidth() & ~1u;
-                uint32_t eh = capture.DesktopHeight() & ~1u;
-                if (enc.Init(capture.Device(), xb::VideoCodec::HEVC, ew, eh, 120, 12000, err)) {
-                    printf("[PASS] EncoderMf HEVC Init on secondary display (%ux%u, %s, hw=%s)\n",
-                           ew, eh, enc.EncoderName().c_str(), enc.IsHardware() ? "true" : "false");
-                } else {
-                    printf("[FAIL] EncoderMf Init on secondary display: %s\n", err.c_str());
-                }
-            } else {
-                printf("[FAIL] SetOutputIndex(%d): %s\n", target_idx, err.c_str());
-            }
-        }
-    }
-
-    bool had_secondary = display_ctrl.HasSecondaryDisplay();
-    display_ctrl.SetSuperScreen(0, 0, 0, false, err);
-    Sleep(300);
-    capture.SetOutputIndex(0, err);
-    printf("[INFO] Restored primary output: %ls (%ux%u)\n",
-           capture.CurrentOutputDeviceName().c_str(),
-           capture.DesktopWidth(), capture.DesktopHeight());
-
-    return (had_secondary && target_idx >= 0) ? 0 : 1;
 }
 
 void print_usage() {
@@ -349,7 +343,6 @@ int main(int argc, char** argv) {
     SetUnhandledExceptionFilter(unhandled_exception_filter);
 
     bool selftest = false;
-    bool test_vdd = false;
     std::string pipe_name;
     std::string tcp_addr;
     std::string token;
@@ -362,8 +355,6 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--selftest") {
             selftest = true;
-        } else if (arg == "--test-vdd") {
-            test_vdd = true;
         } else if (arg == "--pipe" && i + 1 < argc) {
             pipe_name = argv[++i];
         } else if (arg == "--tcp" && i + 1 < argc) {
@@ -392,11 +383,6 @@ int main(int argc, char** argv) {
 
     if (selftest) {
         int rc = run_selftest();
-        CoUninitialize();
-        return rc;
-    }
-    if (test_vdd) {
-        int rc = run_test_vdd();
         CoUninitialize();
         return rc;
     }
@@ -432,13 +418,6 @@ int main(int argc, char** argv) {
 
     ipc.SendCtrlJson("{\"type\":\"auth\",\"token\":\"" + xb::json_escape(token) + "\"}");
 
-    xb::DisplayCtrl display_ctrl;
-    display_ctrl.CaptureOriginalMode();
-    xb::PrivacyScreen privacy_screen;
-    g_privacy_screen.store(&privacy_screen);
-    privacy_screen.SetEnabled(false);
-    xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
-
     xb::CaptureDxgi capture;
     std::string err;
     if (!capture.Init(err)) {
@@ -447,10 +426,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint32_t enc_w = (init_cfg.width > 0) ? init_cfg.width : capture.DesktopWidth();
-    uint32_t enc_h = (init_cfg.height > 0) ? init_cfg.height : capture.DesktopHeight();
-    enc_w &= ~1u;
-    enc_h &= ~1u;
+    uint32_t enc_w = init_cfg.width & ~1u;
+    uint32_t enc_h = init_cfg.height & ~1u;
+    if (enc_w == 0 || enc_h == 0) {
+        cap_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(), enc_w, enc_h);
+    }
 
     xb::EncoderMf encoder;
     if (!encoder.Init(capture.Device(), init_cfg.codec, enc_w, enc_h, init_cfg.fps, init_cfg.bitrate_kbps, err)) {
@@ -510,12 +490,27 @@ int main(int argc, char** argv) {
     std::atomic<bool> reinit_capture{false};
     std::atomic<int> requested_output_idx{-1};
     std::atomic<bool> force_idr{true};
+    std::atomic<bool> client_cursor_mode{false};
+    std::atomic<bool> force_cursor_shape{false};
+    HANDLE input_wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    auto send_video_config = [&](uint32_t w, uint32_t h, uint32_t fps, xb::VideoCodec codec) {
+        char vbuf[256];
+        snprintf(vbuf, sizeof(vbuf),
+                 "{\"type\":\"video_config\",\"width\":%u,\"height\":%u,\"fps\":%u,\"codec\":\"%s\"}",
+                 w, h, fps, (codec == xb::VideoCodec::HEVC ? "hevc" : "h264"));
+        ipc.SendCtrlJson(vbuf);
+    };
+    send_video_config(enc_w, enc_h, init_cfg.fps, init_cfg.codec);
 
     auto now_ms_fn = []() -> int64_t {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     };
     std::atomic<int64_t> last_rx_ms{now_ms_fn()};
+    std::atomic<bool> host_locked_notified{false};
+    xb::PrivacyScreen privacy;
+    xb::DisplayCtrl display_ctrl;
 
     // Dedicated IPC reader thread
     std::thread reader([&]() {
@@ -528,6 +523,7 @@ int main(int argc, char** argv) {
                 last_rx_ms.store(now_ms_fn(), std::memory_order_relaxed);
             }
             if (ch == xb::ChannelId::INPUT) {
+                if (input_wake_ev) SetEvent(input_wake_ev);
                 std::string s(payload.begin(), payload.end());
                 xb::JsonValue jv;
                 if (xb::JsonParser::parse(s, jv)) {
@@ -548,11 +544,15 @@ int main(int argc, char** argv) {
                     std::string codec = jv.get_string("codec", "");
 
                     if (w > 0 && h > 0) {
-                        pending_cfg.width = static_cast<uint32_t>(w) & ~1u;
-                        pending_cfg.height = static_cast<uint32_t>(h) & ~1u;
+                        pending_cfg.req_width = static_cast<uint32_t>(w);
+                        pending_cfg.req_height = static_cast<uint32_t>(h);
+                        fit_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(),
+                                              pending_cfg.req_width, pending_cfg.req_height,
+                                              pending_cfg.width, pending_cfg.height);
                     } else if (w == 0 || h == 0) {
-                        pending_cfg.width = capture.DesktopWidth() & ~1u;
-                        pending_cfg.height = capture.DesktopHeight() & ~1u;
+                        pending_cfg.req_width = 0;
+                        pending_cfg.req_height = 0;
+                        cap_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(), pending_cfg.width, pending_cfg.height);
                     }
                     if (fps >= 1 && fps <= 240) pending_cfg.fps = static_cast<uint32_t>(fps);
                     if (br >= 200) pending_cfg.bitrate_kbps = static_cast<uint32_t>(br);
@@ -561,62 +561,86 @@ int main(int argc, char** argv) {
                             ? xb::VideoCodec::HEVC : xb::VideoCodec::H264;
                     }
                     reconfig_encoder.store(true);
-                } else if (type == "set_superscreen") {
-                    uint32_t w = static_cast<uint32_t>(jv.get_int("width", 1920));
-                    uint32_t h = static_cast<uint32_t>(jv.get_int("height", 1080));
-                    uint32_t hz = static_cast<uint32_t>(jv.get_int("hz", 60));
-                    bool enable = jv.get_bool("enable", true);
-                    std::string derr;
-                    if (!display_ctrl.SetSuperScreen(w, h, hz, enable, derr)) {
-                        ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(derr) + "\"}");
-                    } else {
-                        if (enable) {
-                            if (display_ctrl.HasSecondaryDisplay()) {
-                                int target_idx = -1;
-                                for (int i = 0; i < 25; ++i) {
-                                    target_idx = capture.FindOutputIndexByDeviceName(display_ctrl.TargetDevice());
-                                    if (target_idx >= 0) break;
-                                    Sleep(100);
-                                }
-                                if (target_idx >= 0 && static_cast<uint32_t>(target_idx) != capture.CurrentOutputIndex()) {
-                                    requested_output_idx.store(target_idx);
-                                    reinit_capture.store(true);
-                                } else if (display_ctrl.IsModified()) {
-                                    reinit_capture.store(true);
-                                }
-                                if (jv.get_bool("migrate_windows", false)) {
-                                    display_ctrl.MigrateWindowsToSecondary();
-                                }
-                            } else {
-                                ipc.SendCtrlJson("{\"type\":\"notice\",\"message\":\"No secondary display active; preserving aspect ratio\"}");
-                            }
-                            std::lock_guard<std::mutex> lk(cfg_mu);
-                            // Always encode at the captured monitor's actual dimensions so output never stretches
-                            pending_cfg.width = 0;
-                            pending_cfg.height = 0;
-                            if (hz >= 30 && hz <= 240) pending_cfg.fps = hz;
-                            reconfig_encoder.store(true);
-                        } else {
-                            privacy_screen.SetConfineRect(nullptr);
-                            privacy_screen.SetEnabled(false);
-                            if (capture.CurrentOutputIndex() != 0) {
-                                requested_output_idx.store(0);
-                                reinit_capture.store(true);
-                            } else if (display_ctrl.IsModified() || display_ctrl.TopologyExtended()) {
-                                reinit_capture.store(true);
-                            }
-                            std::lock_guard<std::mutex> lk(cfg_mu);
-                            pending_cfg.width = 0;
-                            pending_cfg.height = 0;
-                            reconfig_encoder.store(true);
-                        }
-                    }
                 } else if (type == "stream_enable") {
                     bool en = jv.get_bool("enable", true);
                     stream_enabled.store(en);
-                    if (en) force_idr.store(true);
+                    if (en) {
+                        force_idr.store(true);
+                        ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                        bool locked = is_workstation_locked();
+                        host_locked_notified.store(locked);
+                        ipc.SendCtrlJson(locked ? "{\"type\":\"lock_state\",\"locked\":true}"
+                                                : "{\"type\":\"lock_state\",\"locked\":false}");
+                    } else {
+                        privacy.SetEnabled(false);
+                        if (display_ctrl.Restore()) {
+                            reinit_capture.store(true);
+                            reconfig_encoder.store(true);
+                        }
+                    }
+                } else if (type == "display_config") {
+                    std::string action = jv.get_string("action", "query");
+                    if (action == "restore") {
+                        if (display_ctrl.Restore()) {
+                            reinit_capture.store(true);
+                            reconfig_encoder.store(true);
+                            force_idr.store(true);
+                        }
+                        ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                    } else if (action == "set") {
+                        int rw = static_cast<int>(jv.get_int("width", 0));
+                        int rh = static_cast<int>(jv.get_int("height", 0));
+                        int rscale = static_cast<int>(jv.get_int("scale", 0));
+                        bool match_aspect = jv.get_bool("match_aspect", false);
+                        double aspect = jv.get_double("aspect", 0.0);
+                        std::string derr;
+                        if (display_ctrl.Apply(rw, rh, rscale, match_aspect, aspect, derr)) {
+                            reinit_capture.store(true);
+                            reconfig_encoder.store(true);
+                            force_idr.store(true);
+                        } else if (!derr.empty()) {
+                            ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(derr) + "\"}");
+                        }
+                        ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                    } else {
+                        ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                    }
                 } else if (type == "privacy_screen") {
-                    privacy_screen.SetEnabled(jv.get_bool("enable", false));
+                    privacy.SetEnabled(jv.get_bool("enable", false));
+                } else if (type == "unlock_host") {
+                    std::string pw = jv.get_string("password");
+                    if (pw.size() <= 256) {
+                        CreateDirectoryW(L"C:\\ProgramData\\XiaobaoDesk", nullptr);
+                        HANDLE hTmp = CreateFileW(
+                            L"C:\\ProgramData\\XiaobaoDesk\\unlock.tmp",
+                            GENERIC_WRITE,
+                            0,
+                            nullptr,
+                            CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL,
+                            nullptr
+                        );
+                        if (hTmp != INVALID_HANDLE_VALUE) {
+                            DWORD written = 0;
+                            if (!pw.empty()) {
+                                WriteFile(hTmp, pw.data(), static_cast<DWORD>(pw.size()), &written, nullptr);
+                            }
+                            FlushFileBuffers(hTmp);
+                            CloseHandle(hTmp);
+                        }
+                        if (!pw.empty()) {
+                            SecureZeroMemory(&pw[0], pw.size());
+                        }
+
+                        wchar_t cmd[] = L"schtasks.exe /Run /TN \"XiaobaoDesk-Unlock\"";
+                        STARTUPINFOW si{};
+                        si.cb = sizeof(si);
+                        PROCESS_INFORMATION pi{};
+                        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+                    }
                 } else if (type == "clipboard") {
                     std::string txt = jv.get_string("text");
                     if (!txt.empty() && txt.size() <= 65536) {
@@ -633,15 +657,47 @@ int main(int argc, char** argv) {
                 } else if (type == "view_only") {
                     input_ctrl.SetViewOnly(jv.get_bool("enable", false));
                 } else if (type == "preserve_cursor") {
-                    input_ctrl.SetPreserveCursor(jv.get_bool("enable", true));
+                    input_ctrl.SetPreserveCursor(jv.get_bool("enable", false));
+                } else if (type == "client_cursor") {
+                    bool en = jv.get_bool("enable", false);
+                    client_cursor_mode.store(en);
+                    if (en) force_cursor_shape.store(true);
                 } else if (type == "desktop_action") {
                     std::string cmd = jv.get_string("cmd");
-                    if (cmd == "privacy_on") {
-                        privacy_screen.SetEnabled(true);
-                    } else if (cmd == "privacy_off") {
-                        privacy_screen.SetEnabled(false);
-                    } else if (cmd == "migrate_windows") {
-                        display_ctrl.MigrateWindowsToSecondary();
+                    if (cmd == "unlock") {
+                        std::string pw = jv.get_string("password");
+                        if (pw.size() <= 256) {
+                            CreateDirectoryW(L"C:\\ProgramData\\XiaobaoDesk", nullptr);
+                            HANDLE hTmp = CreateFileW(
+                                L"C:\\ProgramData\\XiaobaoDesk\\unlock.tmp",
+                                GENERIC_WRITE,
+                                0,
+                                nullptr,
+                                CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL,
+                                nullptr
+                            );
+                            if (hTmp != INVALID_HANDLE_VALUE) {
+                                DWORD written = 0;
+                                if (!pw.empty()) {
+                                    WriteFile(hTmp, pw.data(), static_cast<DWORD>(pw.size()), &written, nullptr);
+                                }
+                                FlushFileBuffers(hTmp);
+                                CloseHandle(hTmp);
+                            }
+                            if (!pw.empty()) {
+                                SecureZeroMemory(&pw[0], pw.size());
+                            }
+
+                            wchar_t unlock_cmd[] = L"schtasks.exe /Run /TN \"XiaobaoDesk-Unlock\"";
+                            STARTUPINFOW si{};
+                            si.cb = sizeof(si);
+                            PROCESS_INFORMATION pi{};
+                            if (CreateProcessW(nullptr, unlock_cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                                CloseHandle(pi.hThread);
+                                CloseHandle(pi.hProcess);
+                            }
+                        }
                     } else if (cmd == "switch_monitor") {
                         uint32_t cnt = capture.OutputCount();
                         if (cnt > 1) {
@@ -661,6 +717,8 @@ int main(int argc, char** argv) {
                         std::string derr;
                         if (!input_ctrl.HandleDesktopAction(cmd, derr)) {
                             ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(derr) + "\"}");
+                        } else if (cmd == "lock") {
+                            ipc.SendCtrlJson("{\"type\":\"lock_state\",\"locked\":true}");
                         }
                     }
                 } else if (type == "request_keyframe" || type == "idr") {
@@ -668,8 +726,6 @@ int main(int argc, char** argv) {
                 } else if (type == "ping") {
                     ipc.SendCtrlJson("{\"type\":\"pong\"}");
                 } else if (type == "shutdown") {
-                    privacy_screen.SetEnabled(false);
-                    xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
                     g_quit.store(true);
                 }
             }
@@ -684,6 +740,12 @@ int main(int argc, char** argv) {
     auto last_stats_tp = start_tp;
     auto last_clip_tp = start_tp;
     auto last_video_tp = start_tp - std::chrono::seconds(5);
+    int last_cur_x = -99999;
+    int last_cur_y = -99999;
+    bool last_cur_vis = false;
+    HCURSOR last_hcursor = nullptr;
+    bool last_shape_vis = false;
+    HCURSOR last_shape_hcursor = nullptr;
     uint64_t video_frames_sent = 0;
     uint64_t interval_frames = 0;
     EncoderConfig active_cfg = pending_cfg;
@@ -692,22 +754,15 @@ int main(int argc, char** argv) {
     std::vector<xb::EncodedFrame> encoded_frames;
 
     while (!g_quit.load() && ipc.IsConnected()) {
-        if ((display_ctrl.HasSecondaryDisplay() || privacy_screen.IsEnabled()) &&
-            (now_ms_fn() - last_rx_ms.load(std::memory_order_relaxed) > 20000)) {
-            privacy_screen.SetConfineRect(nullptr);
-            privacy_screen.SetEnabled(false);
-            display_ctrl.RestoreOriginalMode();
-            xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
-            if (capture.CurrentOutputIndex() != 0) {
-                requested_output_idx.store(0);
-                reinit_capture.store(true);
-            }
-            last_rx_ms.store(now_ms_fn(), std::memory_order_relaxed);
-        }
-
         auto loop_now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(loop_now - last_clip_tp).count() >= 600) {
             last_clip_tp = loop_now;
+            bool cur_locked = is_workstation_locked();
+            if (cur_locked != host_locked_notified.load()) {
+                host_locked_notified.store(cur_locked);
+                ipc.SendCtrlJson(cur_locked ? "{\"type\":\"lock_state\",\"locked\":true}"
+                                            : "{\"type\":\"lock_state\",\"locked\":false}");
+            }
             DWORD seq = GetClipboardSequenceNumber();
             std::lock_guard<std::mutex> lk(clip_mu);
             if (seq != last_clip_seq) {
@@ -747,11 +802,6 @@ int main(int argc, char** argv) {
             }
             RECT cur_rect = capture.CurrentOutputRect();
             input_ctrl.SetTargetRect(cur_rect);
-            if (display_ctrl.HasSecondaryDisplay() && capture.CurrentOutputIndex() != 0) {
-                privacy_screen.SetConfineRect(&cur_rect);
-            } else {
-                privacy_screen.SetConfineRect(nullptr);
-            }
             if (capture.ConsumeAdapterChanged() ||
                 (capture.DesktopWidth() > 0 && (capture.DesktopWidth() & ~1u) != active_cfg.width) ||
                 (capture.DesktopHeight() > 0 && (capture.DesktopHeight() & ~1u) != active_cfg.height)) {
@@ -767,18 +817,35 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 next_cfg = pending_cfg;
             }
-            if (next_cfg.width == 0 || next_cfg.height == 0) {
-                next_cfg.width = capture.DesktopWidth() & ~1u;
-                next_cfg.height = capture.DesktopHeight() & ~1u;
+            if (next_cfg.req_width > 0 && next_cfg.req_height > 0) {
+                fit_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(),
+                                      next_cfg.req_width, next_cfg.req_height,
+                                      next_cfg.width, next_cfg.height);
+            } else if (next_cfg.width == 0 || next_cfg.height == 0) {
+                cap_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(), next_cfg.width, next_cfg.height);
             }
-            std::string eerr;
-            if (encoder.Init(capture.Device(), next_cfg.codec, next_cfg.width, next_cfg.height,
-                             next_cfg.fps, next_cfg.bitrate_kbps, eerr)) {
-                active_cfg = next_cfg;
-                force_idr.store(true);
-                awaiting_output = true;
+            if (next_cfg.codec == active_cfg.codec &&
+                next_cfg.width == active_cfg.width &&
+                next_cfg.height == active_cfg.height &&
+                next_cfg.fps == active_cfg.fps) {
+                if (next_cfg.bitrate_kbps != active_cfg.bitrate_kbps &&
+                    encoder.UpdateBitrate(next_cfg.bitrate_kbps)) {
+                    active_cfg.bitrate_kbps = next_cfg.bitrate_kbps;
+                } else {
+                    force_idr.store(true);
+                    awaiting_output = true;
+                }
             } else {
-                ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(eerr) + "\"}");
+                std::string eerr;
+                if (encoder.Init(capture.Device(), next_cfg.codec, next_cfg.width, next_cfg.height,
+                                 next_cfg.fps, next_cfg.bitrate_kbps, eerr)) {
+                    active_cfg = next_cfg;
+                    send_video_config(active_cfg.width, active_cfg.height, active_cfg.fps, active_cfg.codec);
+                    force_idr.store(true);
+                    awaiting_output = true;
+                } else {
+                    ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(eerr) + "\"}");
+                }
             }
         }
 
@@ -798,29 +865,80 @@ int main(int argc, char** argv) {
         if (access_lost) {
             std::string rerr;
             Sleep(50);
-            capture.ReinitDuplication(rerr);
+            if (!capture.ReinitDuplication(rerr)) {
+                if (rerr.find("E_ACCESSDENIED") != std::string::npos && !host_locked_notified.exchange(true)) {
+                    ipc.SendCtrlJson("{\"type\":\"lock_state\",\"locked\":true}");
+                }
+                Sleep(200);
+                continue;
+            }
+            if (!is_workstation_locked() && host_locked_notified.exchange(false)) {
+                ipc.SendCtrlJson("{\"type\":\"lock_state\",\"locked\":false}");
+            }
             RECT cur_rect = capture.CurrentOutputRect();
             input_ctrl.SetTargetRect(cur_rect);
-            if (display_ctrl.HasSecondaryDisplay() && capture.CurrentOutputIndex() != 0) {
-                privacy_screen.SetConfineRect(&cur_rect);
-            } else {
-                privacy_screen.SetConfineRect(nullptr);
-            }
+            reconfig_encoder.store(true);
             force_idr.store(true);
             awaiting_output = true;
             continue;
+        }
+
+        bool cursor_changed = false;
+        bool use_client_cursor = client_cursor_mode.load();
+        {
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            if (GetCursorInfo(&ci)) {
+                bool vis = (ci.flags & CURSOR_SHOWING) != 0;
+                if (use_client_cursor) {
+                    bool forced = force_cursor_shape.exchange(false);
+                    if (forced || vis != last_shape_vis || (vis && ci.hCursor != last_shape_hcursor)) {
+                        if (!vis) {
+                            ipc.SendCtrlJson("{\"type\":\"cursor_shape\",\"visible\":false}");
+                            last_shape_vis = false;
+                        } else if (ci.hCursor != last_shape_hcursor || forced) {
+                            std::vector<uint8_t> bgra;
+                            int hx = 0, hy = 0;
+                            if (ci.hCursor && capture.ExtractCursorBgra64(ci.hCursor, bgra, hx, hy) && bgra.size() == 16384) {
+                                std::string b64 = base64_encode(bgra.data(), bgra.size());
+                                char hdr[160];
+                                snprintf(hdr, sizeof(hdr),
+                                         "{\"type\":\"cursor_shape\",\"visible\":true,\"w\":64,\"h\":64,\"hotX\":%d,\"hotY\":%d,\"bgra\":\"",
+                                         hx, hy);
+                                ipc.SendCtrlJson(std::string(hdr) + b64 + "\"}");
+                                last_shape_hcursor = ci.hCursor;
+                                last_shape_vis = true;
+                            }
+                        } else {
+                            ipc.SendCtrlJson("{\"type\":\"cursor_shape\",\"visible\":true}");
+                            last_shape_vis = true;
+                        }
+                    }
+                } else {
+                    if (vis != last_cur_vis || (vis && (ci.ptScreenPos.x != last_cur_x || ci.ptScreenPos.y != last_cur_y || ci.hCursor != last_hcursor))) {
+                        last_cur_vis = vis;
+                        last_cur_x = ci.ptScreenPos.x;
+                        last_cur_y = ci.ptScreenPos.y;
+                        last_hcursor = ci.hCursor;
+                        cursor_changed = true;
+                    }
+                }
+            }
         }
 
         if (!bgra_tex && capture.HasFrame()) {
             auto since_video_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 frame_start - last_video_tp
             ).count();
-            if (force_idr.load() || awaiting_output || since_video_ms >= 500) {
+            if (cursor_changed || force_idr.load() || awaiting_output || since_video_ms >= 250) {
                 bgra_tex = capture.LastBgraTexture();
             }
         }
 
         if (bgra_tex) {
+            if (!use_client_cursor) {
+                bgra_tex = capture.CompositeCursorGpu(bgra_tex);
+            }
             ID3D11Texture2D* nv12_tex = nullptr;
             if (capture.ConvertBgraToNv12(bgra_tex, active_cfg.width, active_cfg.height, &nv12_tex) && nv12_tex) {
                 uint64_t pts_us = static_cast<uint64_t>(
@@ -880,20 +998,25 @@ int main(int argc, char** argv) {
         );
         if (elapsed_us + 1000 < frame_interval_us) {
             DWORD sleep_ms = static_cast<DWORD>((frame_interval_us - elapsed_us) / 1000);
-            if (sleep_ms > 0) Sleep(sleep_ms);
+            if (sleep_ms > 0) {
+                if (input_wake_ev) {
+                    WaitForSingleObject(input_wake_ev, sleep_ms);
+                } else {
+                    Sleep(sleep_ms);
+                }
+            }
         }
     }
 
     timeEndPeriod(1);
 
-    privacy_screen.SetEnabled(false);
+    privacy.SetEnabled(false);
+    display_ctrl.Restore();
     audio.StopCapture();
     audio.RestoreHostMute();
-    display_ctrl.RestoreOriginalMode();
-    xb::DisplayCtrl::ForceDetachVirtualDisplaysAndRescueWindows();
-    g_privacy_screen.store(nullptr);
     ipc.Close();
     if (reader.joinable()) reader.join();
+    if (input_wake_ev) CloseHandle(input_wake_ev);
     encoder.Shutdown();
     capture.Shutdown();
     CoUninitialize();

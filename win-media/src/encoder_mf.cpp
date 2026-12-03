@@ -1,4 +1,5 @@
 #include "encoder_mf.h"
+#include <dxgi.h>
 #include <mferror.h>
 #include <initguid.h>
 #include <propvarutil.h>
@@ -73,6 +74,7 @@ bool EncoderMf::Init(ID3D11Device* d3d11_dev,
                      uint32_t bitrate_kbps,
                      std::string& err) {
     Shutdown();
+    last_hw_err_.clear();
 
     codec_ = codec;
     width_ = width;
@@ -91,24 +93,70 @@ bool EncoderMf::Init(ID3D11Device* d3d11_dev,
     out_info.guidMajorType = MFMediaType_Video;
     out_info.guidSubtype = (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264;
 
-    auto try_enum = [&](UINT32 enum_flags, bool hw) -> bool {
+    LUID adapter_luid{};
+    bool has_luid = false;
+    if (d3d11_dev) {
+        ComPtr<IDXGIDevice> dxgi_dev;
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(d3d11_dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) &&
+            SUCCEEDED(dxgi_dev->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC adesc{};
+            if (SUCCEEDED(adapter->GetDesc(&adesc))) {
+                adapter_luid = adesc.AdapterLuid;
+                has_luid = true;
+            }
+        }
+    }
+
+    auto try_enum = [&](UINT32 enum_flags, bool hw, bool require_d3d11) -> bool {
         IMFActivate** activates = nullptr;
         UINT32 count = 0;
-        HRESULT ehr = MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            enum_flags,
-            nullptr,
-            &out_info,
-            &activates,
-            &count
-        );
+        HRESULT ehr = E_FAIL;
+        if (require_d3d11 && has_luid) {
+            ComPtr<IMFAttributes> enum_attrs;
+            if (SUCCEEDED(MFCreateAttributes(&enum_attrs, 1)) && enum_attrs) {
+                enum_attrs->SetBlob(MFT_ENUM_ADAPTER_LUID,
+                                    reinterpret_cast<const UINT8*>(&adapter_luid),
+                                    sizeof(adapter_luid));
+                ehr = MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    enum_flags,
+                    nullptr,
+                    &out_info,
+                    enum_attrs.Get(),
+                    &activates,
+                    &count
+                );
+            }
+        }
         if (FAILED(ehr) || count == 0) {
+            if (activates) {
+                CoTaskMemFree(activates);
+                activates = nullptr;
+            }
+            count = 0;
+            ehr = MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                enum_flags,
+                nullptr,
+                &out_info,
+                &activates,
+                &count
+            );
+        }
+        if (FAILED(ehr) || count == 0) {
+            if (hw && last_hw_err_.empty()) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "MFTEnum(req_d3d11=%d) hr=0x%08X count=%u",
+                         require_d3d11 ? 1 : 0, static_cast<unsigned>(ehr), count);
+                last_hw_err_ = msg;
+            }
             if (activates) CoTaskMemFree(activates);
             return false;
         }
         bool ok = false;
         for (UINT32 i = 0; i < count; ++i) {
-            if (!ok && try_init_mft(activates[i], d3d11_dev, hw)) {
+            if (!ok && try_init_mft(activates[i], d3d11_dev, hw, require_d3d11)) {
                 ok = true;
             }
             activates[i]->Release();
@@ -117,12 +165,16 @@ bool EncoderMf::Init(ID3D11Device* d3d11_dev,
         return ok;
     };
 
-    // 1. Hardware MFT first (Intel QuickSync / NVIDIA NVENC / AMD AMF)
-    if (try_enum(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
+    // Pass 1: Hardware MFT matched to d3d11_dev (zero-copy D3D11, e.g. NVENC on RTX)
+    if (try_enum(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, true)) {
         return true;
     }
-    // 2. Software MFT fallback (sync or async)
-    if (try_enum(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false)) {
+    // Pass 2: Any Hardware MFT fallback
+    if (try_enum(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, false)) {
+        return true;
+    }
+    // Pass 3: Software MFT fallback (sync or async)
+    if (try_enum(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false, false)) {
         return true;
     }
 
@@ -133,7 +185,7 @@ bool EncoderMf::Init(ID3D11Device* d3d11_dev,
     return false;
 }
 
-bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, bool hw) {
+bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, bool hw, bool require_d3d11) {
     if (!activate) return false;
 
     wchar_t* name_w = nullptr;
@@ -144,8 +196,18 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
         CoTaskMemFree(name_w);
     }
 
+    auto rec_hw_err = [&](const char* step, HRESULT ehr) {
+        if (hw) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "%s %s failed hr=0x%08X", friendly_name.c_str(), step, static_cast<unsigned>(ehr));
+            last_hw_err_ = msg;
+        }
+    };
+
     ComPtr<IMFTransform> mft;
-    if (FAILED(activate->ActivateObject(IID_PPV_ARGS(&mft))) || !mft) {
+    HRESULT act_hr = activate->ActivateObject(IID_PPV_ARGS(&mft));
+    if (FAILED(act_hr) || !mft) {
+        rec_hw_err("ActivateObject", act_hr);
         return false;
     }
 
@@ -175,7 +237,7 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     ComPtr<IMFDXGIDeviceManager> mgr;
     UINT reset_token = 0;
     bool use_d3d11 = false;
-    if (d3d11_aware && d3d11_dev) {
+    if (require_d3d11 && d3d11_aware && d3d11_dev) {
         if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &mgr)) && mgr) {
             if (SUCCEEDED(mgr->ResetDevice(d3d11_dev, reset_token))) {
                 if (SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
@@ -184,6 +246,15 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
                 }
             }
         }
+    }
+
+    if (require_d3d11 && !use_d3d11) {
+        rec_hw_err("SetD3DManager", E_FAIL);
+        ComPtr<IMFShutdown> shut;
+        if (SUCCEEDED(mft.As(&shut)) && shut) {
+            shut->Shutdown();
+        }
+        return false;
     }
 
     // Configure output media type first
@@ -197,11 +268,19 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     out_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (codec_ == VideoCodec::H264) {
         out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        out_mt->SetUINT32(MF_MT_MPEG2_LEVEL,
+            (fps_ > 60 || width_ > 1920) ? eAVEncH264VLevel5_2 : eAVEncH264VLevel5_1);
     } else {
         out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
     }
 
-    if (FAILED(mft->SetOutputType(0, out_mt.Get(), 0))) {
+    HRESULT out_hr = mft->SetOutputType(0, out_mt.Get(), 0);
+    if (FAILED(out_hr) && codec_ == VideoCodec::H264) {
+        out_mt->DeleteItem(MF_MT_MPEG2_LEVEL);
+        out_hr = mft->SetOutputType(0, out_mt.Get(), 0);
+    }
+    if (FAILED(out_hr)) {
+        rec_hw_err("SetOutputType", out_hr);
         return false;
     }
 
@@ -214,7 +293,9 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     MFSetAttributeRatio(in_mt.Get(), MF_MT_FRAME_RATE, fps_, 1);
     in_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 
-    if (FAILED(mft->SetInputType(0, in_mt.Get(), 0))) {
+    HRESULT in_hr = mft->SetInputType(0, in_mt.Get(), 0);
+    if (FAILED(in_hr)) {
+        rec_hw_err("SetInputType", in_hr);
         return false;
     }
 
@@ -226,7 +307,7 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
         set_codec_u32(capi.Get(), CODECAPI_AVEncCommonMaxBitRate, bitrate_kbps_ * 1200);
         set_codec_bool(capi.Get(), CODECAPI_AVEncCommonLowLatency, true);
         set_codec_bool(capi.Get(), CODECAPI_AVLowLatencyMode, true);
-        set_codec_u32(capi.Get(), CODECAPI_AVEncMPVGOPSize, fps_);
+        set_codec_u32(capi.Get(), CODECAPI_AVEncMPVGOPSize, fps_ * 2);
         set_codec_u32(capi.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     }
 
@@ -257,6 +338,15 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     mft_provides_samples_ = ((osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0) ||
                             ((osi.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0);
     out_buf_size_ = (osi.cbSize > 0) ? osi.cbSize : (width_ * height_ * 2);
+    return true;
+}
+
+bool EncoderMf::UpdateBitrate(uint32_t bitrate_kbps) {
+    if (!mft_ || !codec_api_) return false;
+    if (bitrate_kbps < 200) bitrate_kbps = 200;
+    bitrate_kbps_ = bitrate_kbps;
+    set_codec_u32(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000);
+    set_codec_u32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, bitrate_kbps * 1200);
     return true;
 }
 

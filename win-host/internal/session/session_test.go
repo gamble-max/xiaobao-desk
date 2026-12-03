@@ -28,7 +28,7 @@ func TestEnableTerminalFalseBlocksConPTY(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		HandleConnection(srvConn, srvFC, cfg, nil, "test")
+		HandleConnection(srvConn, srvFC, cfg, nil, nil, "test")
 	}()
 
 	// Complete challenge-response authentication as client.
@@ -92,4 +92,147 @@ func TestEnableTerminalFalseBlocksConPTY(t *testing.T) {
 
 	_ = cliFC.Close()
 	<-done
+}
+
+func TestPingEchoesExactTimestamp(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	srvFC := protocol.NewFrameConn(srvConn)
+	cliFC := protocol.NewFrameConn(cliConn)
+
+	cfg := &config.Config{
+		HostPassword:   "TestStrongPassword!123",
+		EnableTerminal: false,
+		FileRootDir:    t.TempDir(),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		HandleConnection(srvConn, srvFC, cfg, nil, nil, "test-ping")
+	}()
+
+	chFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	var ch protocol.ChallengeMsg
+	_ = json.Unmarshal(chFrame.Payload, &ch)
+
+	hmacHex := security.ComputeAuthHMAC(ch.Nonce, []byte(cfg.HostPassword))
+	_ = cliFC.WriteCTRL(protocol.AuthMsg{
+		Type:     "auth",
+		DeviceID: "test-device",
+		Role:     "client",
+		HMAC:     hmacHex,
+	})
+	if _, err := cliFC.ReadFrame(); err != nil {
+		t.Fatalf("read auth_ok: %v", err)
+	}
+
+	const wantTs int64 = 1732500123456
+	if err := cliFC.WriteCTRL(protocol.PingPongMsg{Type: "ping", Ts: wantTs}); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	pongFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read pong: %v", err)
+	}
+	var pong protocol.PingPongMsg
+	if err := json.Unmarshal(pongFrame.Payload, &pong); err != nil {
+		t.Fatalf("unmarshal pong: %v", err)
+	}
+	if pong.Type != "pong" || pong.Ts != wantTs {
+		t.Fatalf("expected pong with ts=%d, got type=%q ts=%d", wantTs, pong.Type, pong.Ts)
+	}
+
+	_ = cliFC.Close()
+	<-done
+}
+
+type mockUDPRegistrar struct {
+	registeredSID   uint64
+	registeredKey   []byte
+	unregisteredSID uint64
+	calledReg       bool
+	calledUnreg     bool
+}
+
+func (m *mockUDPRegistrar) RegisterUDPSession(sid uint64, key []byte, _ func([]byte)) {
+	m.calledReg = true
+	m.registeredSID = sid
+	m.registeredKey = append([]byte(nil), key...)
+}
+
+func (m *mockUDPRegistrar) UnregisterUDPSession(sid uint64) {
+	m.calledUnreg = true
+	m.unregisteredSID = sid
+}
+
+func TestUDPReadySentOnAuth(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	srvFC := protocol.NewFrameConn(srvConn)
+	cliFC := protocol.NewFrameConn(cliConn)
+
+	cfg := &config.Config{
+		HostPassword:   "TestStrongPassword!123",
+		EnableTerminal: false,
+		FileRootDir:    t.TempDir(),
+	}
+
+	reg := &mockUDPRegistrar{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		HandleConnection(srvConn, srvFC, cfg, nil, reg, "test-udp")
+	}()
+
+	chFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	var ch protocol.ChallengeMsg
+	_ = json.Unmarshal(chFrame.Payload, &ch)
+
+	hmacHex := security.ComputeAuthHMAC(ch.Nonce, []byte(cfg.HostPassword))
+	_ = cliFC.WriteCTRL(protocol.AuthMsg{
+		Type:     "auth",
+		DeviceID: "test-device",
+		Role:     "client",
+		HMAC:     hmacHex,
+	})
+	if _, err := cliFC.ReadFrame(); err != nil {
+		t.Fatalf("read auth_ok: %v", err)
+	}
+
+	udpFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read udp_ready: %v", err)
+	}
+	var msg struct {
+		Type string `json:"type"`
+		Port int    `json:"port"`
+		SID  string `json:"sid"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal(udpFrame.Payload, &msg); err != nil {
+		t.Fatalf("unmarshal udp_ready: %v", err)
+	}
+	if msg.Type != "udp_ready" || msg.Port != 21118 || len(msg.SID) != 16 || len(msg.Key) != 64 {
+		t.Fatalf("unexpected udp_ready payload: %+v", msg)
+	}
+	if !reg.calledReg || len(reg.registeredKey) != 32 {
+		t.Fatalf("expected RegisterUDPSession to be called with 32-byte key")
+	}
+
+	_ = cliFC.Close()
+	<-done
+	if !reg.calledUnreg || reg.unregisteredSID != reg.registeredSID {
+		t.Fatalf("expected UnregisterUDPSession(%d), got called=%v sid=%d", reg.registeredSID, reg.calledUnreg, reg.unregisteredSID)
+	}
 }

@@ -55,6 +55,20 @@
             android:textSize="11sp" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/tvTermNoticeBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="#451A03"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="10dp"
+        android:text="电脑没有开启远程终端，请在电脑客户端设置中开启"
+        android:textColor="#FEF3C7"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <ScrollView
         android:id="@+id/svTerminalOutput"
         android:layout_width="match_parent"

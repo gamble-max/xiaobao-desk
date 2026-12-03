@@ -62,6 +62,11 @@ type relaySlot struct {
 	doneOnce sync.Once
 }
 
+type punchSlot struct {
+	client    *ControlSession
+	expiresAt time.Time
+}
+
 // Registry manages registered hosts and pending relay_bind rendezvous slots.
 type Registry struct {
 	mu      sync.RWMutex
@@ -70,6 +75,9 @@ type Registry struct {
 
 	relayMu sync.Mutex
 	relays  map[string]*relaySlot
+
+	punchMu sync.Mutex
+	punches map[string]*punchSlot
 }
 
 // NewRegistry creates a new Registry with the given peer TTL.
@@ -81,7 +89,44 @@ func NewRegistry(peerTTL time.Duration) *Registry {
 		peers:   make(map[string]*PeerRecord),
 		peerTTL: peerTTL,
 		relays:  make(map[string]*relaySlot),
+		punches: make(map[string]*punchSlot),
 	}
+}
+
+// RegisterPunch stores a short-lived client ControlSession awaiting a host punch_answer.
+func (r *Registry) RegisterPunch(punchID string, client *ControlSession) {
+	if punchID == "" || client == nil {
+		return
+	}
+	now := time.Now()
+	r.punchMu.Lock()
+	for k, v := range r.punches {
+		if now.After(v.expiresAt) {
+			delete(r.punches, k)
+		}
+	}
+	r.punches[punchID] = &punchSlot{
+		client:    client,
+		expiresAt: now.Add(15 * time.Second),
+	}
+	r.punchMu.Unlock()
+}
+
+// PopPunch retrieves and removes the waiting client ControlSession for punchID.
+func (r *Registry) PopPunch(punchID string) *ControlSession {
+	if punchID == "" {
+		return nil
+	}
+	r.punchMu.Lock()
+	slot, ok := r.punches[punchID]
+	if ok {
+		delete(r.punches, punchID)
+	}
+	r.punchMu.Unlock()
+	if !ok || time.Now().After(slot.expiresAt) {
+		return nil
+	}
+	return slot.client
 }
 
 // RegisterPeer stores or updates a host's endpoints, TLS fingerprint, and active control session.

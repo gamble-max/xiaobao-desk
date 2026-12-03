@@ -7,13 +7,18 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xiaobaodesk/win-host/internal/config"
+	"github.com/xiaobaodesk/win-host/internal/netbind"
 	"github.com/xiaobaodesk/win-host/internal/protocol"
 	"github.com/xiaobaodesk/win-host/internal/security"
+	"github.com/xiaobaodesk/win-host/internal/upnp"
 )
 
 // RelayHandler is invoked when xb-hub splices a client onto the host's TLS stream via relay_bind.
@@ -26,6 +31,8 @@ type Client struct {
 	hostCertSHA   string
 	listenPort    int
 	onRelay       RelayHandler
+	serverTLS     *tls.Config
+	onPunch       func(conn net.Conn, fc *protocol.FrameConn, remote string)
 }
 
 func New(cfg *config.Config, hostCertSHA string, onRelay RelayHandler) *Client {
@@ -41,6 +48,13 @@ func New(cfg *config.Config, hostCertSHA string, onRelay RelayHandler) *Client {
 		listenPort:  port,
 		onRelay:     onRelay,
 	}
+}
+
+// SetDirectPunchHandler configures the server TLS config and session handler used for
+// hub-coordinated bidirectional TCP simultaneous-open P2P connections.
+func (c *Client) SetDirectPunchHandler(serverTLS *tls.Config, onPunch func(conn net.Conn, fc *protocol.FrameConn, remote string)) {
+	c.serverTLS = serverTLS
+	c.onPunch = onPunch
 }
 
 // Run maintains a persistent signaling & standby relay connection to xb-hub until ctx is canceled.
@@ -71,22 +85,18 @@ func (c *Client) Run(ctx context.Context) {
 }
 
 func (c *Client) dialAndAuthHub(ctx context.Context) (*tls.Conn, *protocol.FrameConn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	tlsCfg := security.NewPinnedClientTLSConfig(c.cfg.HubCertSHA256)
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", c.cfg.HubAddr)
+	if host, _, err := net.SplitHostPort(c.cfg.HubAddr); err == nil && host != "" && net.ParseIP(host) == nil {
+		tlsCfg.ServerName = host
+	}
+	rawConn, err := netbind.DialContext(dialCtx, "tcp", c.cfg.HubAddr, 10*time.Second)
 	if err != nil {
-		if resolved := resolveViaFallbackDNS(ctx, c.cfg.HubAddr); resolved != "" && resolved != c.cfg.HubAddr {
-			if retryConn, retryErr := dialer.DialContext(ctx, "tcp", resolved); retryErr == nil {
-				rawConn = retryConn
-				err = nil
-			}
-		}
-		if err != nil {
-			return nil, nil, err
-		}
+		return nil, nil, err
 	}
 	tlsConn := tls.Client(rawConn, tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 		_ = tlsConn.Close()
 		return nil, nil, fmt.Errorf("tls handshake: %w", err)
 	}
@@ -198,20 +208,37 @@ func (c *Client) connectAndServe(ctx context.Context) (handedOff bool, err error
 	}
 	log.Printf("[hubclient] registered host %s with %d endpoints", c.cfg.HostID, len(endpoints))
 
-	// 3. Keepalive ticker
-	stopPing := make(chan struct{})
-	defer close(stopPing)
+	// 3. Keepalive ticker (10s) & local interface monitor (8s)
+	lastSig := localInterfaceIPsSignature()
+	stopBG := make(chan struct{})
+	defer close(stopBG)
 	go func() {
-		ticker := time.NewTicker(25 * time.Second)
-		defer ticker.Stop()
+		pingTicker := time.NewTicker(10 * time.Second)
+		ifaceTicker := time.NewTicker(8 * time.Second)
+		defer pingTicker.Stop()
+		defer ifaceTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-stopPing:
+			case <-stopBG:
 				return
-			case <-ticker.C:
+			case <-pingTicker.C:
 				_ = fc.WriteCTRL(protocol.PingPongMsg{Type: "ping", Ts: time.Now().UnixMilli()})
+			case <-ifaceTicker.C:
+				sig := localInterfaceIPsSignature()
+				if sig != lastSig {
+					lastSig = sig
+					newEps := c.discoverEndpoints(ctx)
+					if err := fc.WriteCTRL(protocol.PeerRegisterMsg{
+						Type:      "peer_register",
+						HostID:    c.cfg.HostID,
+						Endpoints: newEps,
+						CertSHA:   c.hostCertSHA,
+					}); err == nil {
+						log.Printf("[hubclient] local interfaces changed, re-registered %d endpoints", len(newEps))
+					}
+				}
 			}
 		}
 	}()
@@ -222,6 +249,7 @@ func (c *Client) connectAndServe(ctx context.Context) (handedOff bool, err error
 			_ = tlsConn.Close()
 			return false, ctx.Err()
 		}
+		_ = tlsConn.SetReadDeadline(time.Now().Add(25 * time.Second))
 		frame, err := fc.ReadFrame()
 		if err != nil {
 			_ = tlsConn.Close()
@@ -242,8 +270,196 @@ func (c *Client) connectAndServe(ctx context.Context) (handedOff bool, err error
 			_ = json.Unmarshal(frame.Payload, &bind)
 			log.Printf("[hubclient] relay_bind requested (session=%s), opening fresh relay stream", bind.SessionID)
 			go c.openRelayStream(ctx, bind)
+		case "punch_offer":
+			var offer punchOfferMsg
+			if err := json.Unmarshal(frame.Payload, &offer); err == nil && offer.PunchID != "" {
+				c.handlePunchOffer(ctx, fc, offer)
+			}
 		}
 	}
+}
+
+type punchOfferMsg struct {
+	Type         string   `json:"type"`
+	PunchID      string   `json:"punch_id"`
+	HostID       string   `json:"host_id"`
+	FromDeviceID string   `json:"from_device_id"`
+	Endpoints    []string `json:"endpoints"`
+}
+
+func (c *Client) handlePunchOffer(ctx context.Context, fc *protocol.FrameConn, offer punchOfferMsg) {
+	if c.serverTLS == nil || c.onPunch == nil {
+		return
+	}
+	_, _, physIP4, physIP6 := netbind.FindPhysicalIPs()
+	var port6, port4 int
+	var punchEps []string
+	if physIP6 != nil {
+		if p, err := netbind.ReserveEphemeralTCPPort(physIP6); err == nil && p > 0 {
+			port6 = p
+			punchEps = append(punchEps, net.JoinHostPort(physIP6.String(), strconv.Itoa(p)))
+		}
+	}
+	if physIP4 != nil {
+		if p, err := netbind.ReserveEphemeralTCPPort(physIP4); err == nil && p > 0 {
+			port4 = p
+			punchEps = append(punchEps, net.JoinHostPort(physIP4.String(), strconv.Itoa(p)))
+		}
+	}
+	punchEps = append(punchEps, c.discoverEndpoints(ctx)...)
+
+	if err := fc.WriteCTRL(map[string]any{
+		"type":        "punch_answer",
+		"punch_id":    offer.PunchID,
+		"host_id":     c.cfg.HostID,
+		"cert_sha256": c.hostCertSHA,
+		"endpoints":   punchEps,
+	}); err != nil {
+		log.Printf("[hubclient] write punch_answer failed (punch=%s): %v", offer.PunchID, err)
+		return
+	}
+	log.Printf("[hubclient] punch_offer (punch=%s) from=%s client_eps=%v -> host_punch_eps=%v",
+		offer.PunchID, offer.FromDeviceID, offer.Endpoints, punchEps[:minInt(2, len(punchEps))])
+	go c.executePunch(ctx, offer.PunchID, port6, port4, physIP6, physIP4, offer.Endpoints)
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (c *Client) executePunch(
+	ctx context.Context,
+	punchID string,
+	port6, port4 int,
+	physIP6, physIP4 net.IP,
+	clientEps []string,
+) {
+	punchCtx, cancel := context.WithTimeout(ctx, 3200*time.Millisecond)
+	defer cancel()
+
+	var won atomic.Bool
+	var wg sync.WaitGroup
+
+	acceptAndServe := func(raw net.Conn, via string) {
+		if !won.CompareAndSwap(false, true) {
+			_ = raw.Close()
+			return
+		}
+		cancel()
+		if tc, ok := raw.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetWriteBuffer(128 * 1024)
+		}
+		tlsConn := tls.Server(raw, c.serverTLS)
+		hsCtx, hsCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := tlsConn.HandshakeContext(hsCtx)
+		hsCancel()
+		if err != nil {
+			_ = tlsConn.Close()
+			log.Printf("[hubclient] punch TLS handshake failed (%s, punch=%s): %v", via, punchID, err)
+			return
+		}
+		log.Printf("[hubclient] bidirectional P2P punch succeeded (%s, punch=%s, remote=%s)", via, punchID, raw.RemoteAddr().String())
+		c.onPunch(tlsConn, protocol.NewFrameConn(tlsConn), raw.RemoteAddr().String())
+	}
+
+	// Keep a SO_REUSEADDR listener open on port6/port4 during the punch window so incoming SYNs
+	// never trigger a TCP RST between simultaneous-open attempts.
+	var listeners []net.Listener
+	startPunchListener := func(ip net.IP, port int, tag string) {
+		if ip == nil || port <= 0 {
+			return
+		}
+		network := "tcp4"
+		if ip.To4() == nil {
+			network = "tcp6"
+		}
+		ln, err := netbind.ListenReuseTCP(punchCtx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+		if err != nil {
+			return
+		}
+		listeners = append(listeners, ln)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !won.Load() && punchCtx.Err() == nil {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				acceptAndServe(c, tag)
+				return
+			}
+		}()
+	}
+	startPunchListener(physIP6, port6, "listen-v6")
+	startPunchListener(physIP4, port4, "listen-v4")
+	go func() {
+		<-punchCtx.Done()
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+
+	for _, ep := range clientEps {
+		host, portStr, err := net.SplitHostPort(strings.TrimSpace(ep))
+		if err != nil {
+			continue
+		}
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum <= 0 || portNum > 65535 {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || netbind.IsFakeOrUnusableEndpointIP(ip) {
+			continue
+		}
+		isV6 := ip.To4() == nil
+		target := net.JoinHostPort(ip.String(), portStr)
+
+		if isV6 && physIP6 != nil && port6 > 0 {
+			wg.Add(1)
+			go func(dst string) {
+				defer wg.Done()
+				laddr := &net.TCPAddr{IP: physIP6, Port: port6}
+				for i := 0; i < 3 && !won.Load() && punchCtx.Err() == nil; i++ {
+					conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1200*time.Millisecond)
+					if err == nil {
+						acceptAndServe(conn, "sim-v6")
+						return
+					}
+				}
+			}(target)
+
+			// Also try reverse-connect from ephemeral port 0 in case client opened a passive ServerSocket
+			wg.Add(1)
+			go func(dst string) {
+				defer wg.Done()
+				laddr := &net.TCPAddr{IP: physIP6, Port: 0}
+				conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1500*time.Millisecond)
+				if err == nil {
+					acceptAndServe(conn, "rev-v6")
+				}
+			}(target)
+		} else if !isV6 && physIP4 != nil && port4 > 0 {
+			wg.Add(1)
+			go func(dst string) {
+				defer wg.Done()
+				laddr := &net.TCPAddr{IP: physIP4, Port: port4}
+				for i := 0; i < 3 && !won.Load() && punchCtx.Err() == nil; i++ {
+					conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1000*time.Millisecond)
+					if err == nil {
+						acceptAndServe(conn, "sim-v4")
+						return
+					}
+				}
+			}(target)
+		}
+	}
+	wg.Wait()
 }
 
 func (c *Client) discoverEndpoints(ctx context.Context) []string {
@@ -261,57 +477,74 @@ func (c *Client) discoverEndpoints(ctx context.Context) []string {
 
 	// Query UDP 21116 endpoint reflection from xb-hub
 	if pub := c.reflectUDPEndpoint(ctx); pub != "" {
-		add(pub)
+		if h, _, err := net.SplitHostPort(pub); err == nil {
+			if ip := net.ParseIP(h); ip == nil || !netbind.IsFakeOrUnusableEndpointIP(ip) {
+				add(pub)
+			}
+		}
 	}
 
-	// Enumerate local IPv6 and IPv4 (LAN / Radmin VPN) interfaces
-	ifaces, err := net.Interfaces()
-	if err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-				continue
+	// Include UPnP IGD mapped external endpoint if available
+	if upnpEP := upnp.MappedEndpoint(); upnpEP != "" {
+		if h, _, err := net.SplitHostPort(upnpEP); err == nil {
+			if ip := net.ParseIP(h); ip == nil || !netbind.IsFakeOrUnusableEndpointIP(ip) {
+				add(upnpEP)
 			}
-			addrs, err := iface.Addrs()
-			if err != nil {
-				continue
-			}
-			for _, addr := range addrs {
-				ipNet, ok := addr.(*net.IPNet)
-				if !ok {
-					continue
-				}
-				ip := ipNet.IP
-				if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-					continue
-				}
-				if ip4 := ip.To4(); ip4 != nil {
-					add(net.JoinHostPort(ip4.String(), strconv.Itoa(c.listenPort)))
-				} else if ip.To16() != nil {
-					add(net.JoinHostPort(ip.String(), strconv.Itoa(c.listenPort)))
-				}
-			}
+		}
+	}
+
+	// Enumerate local IPv6 and IPv4 (LAN / Radmin VPN) interfaces, filtering out proxy TUNs & fake IPs
+	for _, ip := range collectLocalNonTunIPs() {
+		if ip4 := ip.To4(); ip4 != nil {
+			add(net.JoinHostPort(ip4.String(), strconv.Itoa(c.listenPort)))
+		} else if ip.To16() != nil {
+			add(net.JoinHostPort(ip.String(), strconv.Itoa(c.listenPort)))
 		}
 	}
 	return eps
 }
 
-func resolveViaFallbackDNS(ctx context.Context, addr string) string {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || net.ParseIP(host) != nil {
-		return ""
+func collectLocalNonTunIPs() []net.IP {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
 	}
-	r := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			return d.DialContext(ctx, "udp", "223.5.5.5:53")
-		},
+	var out []net.IP
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		var ips []net.IP
+		for _, addr := range addrs {
+			if ipNet, ok := addr.(*net.IPNet); ok {
+				ips = append(ips, ipNet.IP)
+			}
+		}
+		if netbind.IsProxyTunInterface(iface.Name, ips) {
+			continue
+		}
+		for _, ip := range ips {
+			if netbind.IsFakeOrUnusableEndpointIP(ip) {
+				continue
+			}
+			out = append(out, ip)
+		}
 	}
-	ips, err := r.LookupHost(ctx, host)
-	if err != nil || len(ips) == 0 {
-		return ""
+	return out
+}
+
+func localInterfaceIPsSignature() string {
+	ips := collectLocalNonTunIPs()
+	strs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		strs = append(strs, ip.String())
 	}
-	return net.JoinHostPort(ips[0], port)
+	sort.Strings(strs)
+	return strings.Join(strs, ",")
 }
 
 type udpReflectReq struct {
@@ -328,11 +561,7 @@ type udpReflectResp struct {
 }
 
 func (c *Client) reflectUDPEndpoint(ctx context.Context) string {
-	raddr, err := net.ResolveUDPAddr("udp", c.cfg.HubAddr)
-	if err != nil {
-		return ""
-	}
-	conn, err := net.DialUDP("udp", nil, raddr)
+	conn, err := netbind.DialUDP(ctx, c.cfg.HubAddr, 2*time.Second)
 	if err != nil {
 		return ""
 	}

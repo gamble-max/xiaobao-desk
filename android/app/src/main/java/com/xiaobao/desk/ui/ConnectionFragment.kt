@@ -22,7 +22,11 @@ import com.google.android.material.textfield.TextInputEditText
 import com.xiaobao.desk.R
 import com.xiaobao.desk.core.ConnectionConfig
 import com.xiaobao.desk.core.ConnectionState
+import com.xiaobao.desk.core.DiscoveredHost
+import com.xiaobao.desk.core.LanDiscoveryClient
 import com.xiaobao.desk.core.XbConnectionManager
+import com.xiaobao.desk.core.normalizeResolutionTier
+import com.xiaobao.desk.core.resolutionTierDimensions
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -32,10 +36,14 @@ import kotlin.math.roundToInt
 class ConnectionFragment : Fragment() {
 
     private lateinit var profileStore: ConnectionProfileStore
+    private lateinit var cardClipboardBanner: MaterialCardView
+    private lateinit var btnImportFromBanner: MaterialButton
+    private lateinit var llDiscoveredHosts: LinearLayout
+    private lateinit var tvLanEmptyHint: TextView
+    private lateinit var btnRefreshLan: MaterialButton
     private lateinit var llProfileCards: LinearLayout
     private lateinit var tvEmptyProfiles: TextView
-    private lateinit var chipGroupDisplayMode: ChipGroup
-    private lateinit var tvDisplayModeHint: TextView
+    private lateinit var chipGroupResolution: ChipGroup
     private lateinit var chipGroupFps: ChipGroup
     private lateinit var chipGroupCodec: ChipGroup
     private lateinit var sliderBitrate: Slider
@@ -47,6 +55,7 @@ class ConnectionFragment : Fragment() {
     private var activeProfile: ConnectionProfile? = null
     private var totpCode: String = ""
     private var awaitingStreamLaunch = false
+    private var awaitingTerminalLaunch = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -58,10 +67,14 @@ class ConnectionFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         profileStore = ConnectionProfileStore(requireContext())
 
+        cardClipboardBanner = view.findViewById(R.id.cardClipboardImportBanner)
+        btnImportFromBanner = view.findViewById(R.id.btnImportFromBanner)
+        llDiscoveredHosts = view.findViewById(R.id.llDiscoveredHosts)
+        tvLanEmptyHint = view.findViewById(R.id.tvLanEmptyHint)
+        btnRefreshLan = view.findViewById(R.id.btnRefreshLan)
         llProfileCards = view.findViewById(R.id.llProfileCards)
         tvEmptyProfiles = view.findViewById(R.id.tvEmptyProfiles)
-        chipGroupDisplayMode = view.findViewById(R.id.chipGroupDisplayMode)
-        tvDisplayModeHint = view.findViewById(R.id.tvDisplayModeHint)
+        chipGroupResolution = view.findViewById(R.id.chipGroupResolution)
         chipGroupFps = view.findViewById(R.id.chipGroupFps)
         chipGroupCodec = view.findViewById(R.id.chipGroupCodec)
         sliderBitrate = view.findViewById(R.id.sliderBitrate)
@@ -74,10 +87,13 @@ class ConnectionFragment : Fragment() {
             tvBitrateValue.text = "${value.toInt()} Mbps"
         }
 
-        chipGroupDisplayMode.setOnCheckedStateChangeListener { _, _ ->
-            updateDisplayModeHint()
+        btnImportFromBanner.setOnClickListener {
+            pastePairingCodeFromClipboard()
+            cardClipboardBanner.visibility = View.GONE
         }
-
+        btnRefreshLan.setOnClickListener {
+            scanLanHosts()
+        }
         view.findViewById<MaterialButton>(R.id.btnScanLan).setOnClickListener {
             pastePairingCodeFromClipboard()
         }
@@ -92,6 +108,7 @@ class ConnectionFragment : Fragment() {
                 startConnect(false)
             } else {
                 awaitingStreamLaunch = false
+                awaitingTerminalLaunch = false
                 main.connectionManager.disconnect()
             }
         }
@@ -101,21 +118,163 @@ class ConnectionFragment : Fragment() {
         if (activeProfile == null && allProfiles.isNotEmpty()) {
             applyProfile(allProfiles.first())
         } else {
-            chipGroupDisplayMode.check(
-                if (appDefaults.defaultSuperScreen) R.id.chipModeExtended else R.id.chipModeMirror
-            )
-            when (appDefaults.defaultFps) {
-                60 -> chipGroupFps.check(R.id.chipFps60)
-                144 -> chipGroupFps.check(R.id.chipFps144)
-                else -> chipGroupFps.check(R.id.chipFps120)
-            }
-            chipGroupCodec.check(if (appDefaults.defaultCodec == "h264") R.id.chipCodecH264 else R.id.chipCodecHevc)
-            sliderBitrate.value = appDefaults.defaultBitrateMbps.toFloat().coerceIn(2f, 50f)
+            checkResolutionChip(appDefaults.defaultResolution)
+            checkFpsChip(appDefaults.defaultFps)
+            chipGroupCodec.check(if (appDefaults.defaultCodec == "hevc") R.id.chipCodecHevc else R.id.chipCodecH264)
+            sliderBitrate.value = appDefaults.defaultBitrateMbps.toFloat().coerceIn(2f, 32f)
             tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
             renderProfiles(allProfiles)
         }
-        updateDisplayModeHint()
         observeConnection()
+        scanLanHosts()
+        checkClipboardImportBanner()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checkClipboardImportBanner()
+    }
+
+    private fun checkClipboardImportBanner() {
+        val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val raw = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(requireContext())?.toString()?.trim().orEmpty()
+        cardClipboardBanner.visibility = if (raw.contains("xiaobaodesk://import")) View.VISIBLE else View.GONE
+    }
+
+    private fun scanLanHosts() {
+        val main = activity as? MainActivity ?: return
+        btnRefreshLan.isEnabled = false
+        tvLanEmptyHint.visibility = View.VISIBLE
+        tvLanEmptyHint.text = "正在扫描同一 Wi-Fi 下的 XiaobaoDesk 电脑..."
+        viewLifecycleOwner.lifecycleScope.launch {
+            val physNet = main.connectionManager.findBestPhysicalNetwork()
+            val hosts = LanDiscoveryClient().discover(physNet, 750L)
+            if (!isAdded) return@launch
+            btnRefreshLan.isEnabled = true
+            renderDiscoveredHosts(hosts)
+        }
+    }
+
+    private fun renderDiscoveredHosts(hosts: List<DiscoveredHost>) {
+        llDiscoveredHosts.removeAllViews()
+        if (hosts.isEmpty()) {
+            tvLanEmptyHint.visibility = View.VISIBLE
+            tvLanEmptyHint.text = "未发现局域网电脑，请确认电脑端已启动或点击「刷新附近电脑」重试。"
+            return
+        }
+        tvLanEmptyHint.visibility = View.GONE
+        val ctx = requireContext()
+        val density = resources.displayMetrics.density
+
+        for (h in hosts) {
+            val card = MaterialCardView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (8 * density).toInt()
+                }
+                radius = 12 * density
+                setCardBackgroundColor(ctx.getColor(R.color.xb_bg_primary))
+                strokeWidth = density.toInt().coerceAtLeast(1)
+                strokeColor = ctx.getColor(R.color.xb_border_subtle)
+                setOnClickListener { promptPasswordAndConnectDiscovered(h) }
+            }
+
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                val pad = (12 * density).toInt()
+                setPadding(pad, pad, pad, pad)
+            }
+
+            val textCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvName = TextView(ctx).apply {
+                text = h.name
+                textSize = 14f
+                setTextColor(ctx.getColor(R.color.xb_text_primary))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+            val tvAddr = TextView(ctx).apply {
+                text = "${h.ip}:${h.port}  •  ${h.certSha256.take(12)}…"
+                textSize = 11f
+                setTextColor(ctx.getColor(R.color.xb_text_muted))
+            }
+            textCol.addView(tvName)
+            textCol.addView(tvAddr)
+
+            val btnQuick = MaterialButton(ctx).apply {
+                text = "直连"
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+                setOnClickListener { promptPasswordAndConnectDiscovered(h) }
+            }
+
+            row.addView(textCol)
+            row.addView(btnQuick)
+            card.addView(row)
+            llDiscoveredHosts.addView(card)
+        }
+    }
+
+    private fun promptPasswordAndConnectDiscovered(host: DiscoveredHost) {
+        val existing = profileStore.loadAll().firstOrNull {
+            it.hostId == host.hostId ||
+                it.hostCertFingerprint.equals(host.certSha256, ignoreCase = true) ||
+                it.certFingerprint.equals(host.certSha256, ignoreCase = true)
+        }
+        val input = TextInputEditText(requireContext()).apply {
+            hint = "输入电脑连接密码"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(existing?.password.orEmpty())
+        }
+        val container = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("直连 ${host.name}")
+            .setMessage("${host.ip}:${host.port} (SHA-256 已自动校验)")
+            .setView(container)
+            .setPositiveButton("立即连接") { _, _ ->
+                val pass = input.text?.toString().orEmpty()
+                val profile = (existing?.copy(
+                    name = host.name,
+                    directAddress = "${host.ip}:${host.port}",
+                    hostId = host.hostId,
+                    hostCertFingerprint = host.certSha256,
+                    certFingerprint = existing.certFingerprint.ifBlank { host.certSha256 },
+                    password = pass,
+                    superScreen = false,
+                    resolution = selectedResolution(),
+                    fps = selectedFps(),
+                    codec = selectedCodec(),
+                    bitrateMbps = sliderBitrate.value.toInt()
+                ) ?: ConnectionProfile(
+                    name = host.name,
+                    directAddress = "${host.ip}:${host.port}",
+                    hostId = host.hostId,
+                    certFingerprint = host.certSha256,
+                    hostCertFingerprint = host.certSha256,
+                    password = pass,
+                    superScreen = false,
+                    resolution = selectedResolution(),
+                    fps = selectedFps(),
+                    codec = selectedCodec(),
+                    bitrateMbps = sliderBitrate.value.toInt()
+                ))
+                profileStore.upsert(profile)
+                reloadAndConnect(profile)
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     fun reloadAndConnect(profile: ConnectionProfile) {
@@ -129,13 +288,18 @@ class ConnectionFragment : Fragment() {
         applyProfile(profile)
     }
 
-    private fun updateDisplayModeHint() {
-        val isExtended = chipGroupDisplayMode.checkedChipId == R.id.chipModeExtended
-        tvDisplayModeHint.text = if (isExtended) {
-            "按手机触控缩放比例扩展为电脑无线副屏，自动将窗口与焦点移至副屏。"
+    private fun applyProfile(p: ConnectionProfile) {
+        activeProfile = p
+        checkResolutionChip(p.resolution)
+        checkFpsChip(p.fps)
+        if (p.codec == "hevc") {
+            chipGroupCodec.check(R.id.chipCodecHevc)
         } else {
-            "保持电脑原屏幕比例居中显示，不拉伸、不改动主屏分辨率。"
+            chipGroupCodec.check(R.id.chipCodecH264)
         }
+        sliderBitrate.value = p.bitrateMbps.toFloat().coerceIn(2f, 32f)
+        tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
+        renderProfiles(profileStore.loadAll())
     }
 
     private fun renderProfiles(profiles: List<ConnectionProfile>) {
@@ -181,7 +345,14 @@ class ConnectionFragment : Fragment() {
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
             }
             val tvSub = TextView(ctx).apply {
-                text = "服务端: ${p.hubAddress.ifBlank { "未填写" }}"
+                val summary = when {
+                    p.directAddress.isNotBlank() && p.hubAddress.isNotBlank() ->
+                        "直连: ${p.directAddress} | 中继: ${p.hubAddress}"
+                    p.directAddress.isNotBlank() -> "直连: ${p.directAddress}"
+                    p.hubAddress.isNotBlank() -> "服务端: ${p.hubAddress}"
+                    else -> "未填写地址"
+                }
+                text = summary
                 textSize = 12f
                 setTextColor(if (isSelected) ctx.getColor(R.color.xb_primary) else ctx.getColor(R.color.xb_text_muted))
             }
@@ -206,26 +377,6 @@ class ConnectionFragment : Fragment() {
             card.addView(row)
             llProfileCards.addView(card)
         }
-    }
-
-    private fun applyProfile(p: ConnectionProfile) {
-        activeProfile = p
-        chipGroupDisplayMode.check(
-            if (p.superScreen) R.id.chipModeExtended else R.id.chipModeMirror
-        )
-        updateDisplayModeHint()
-        when (p.fps) {
-            60 -> chipGroupFps.check(R.id.chipFps60)
-            144 -> chipGroupFps.check(R.id.chipFps144)
-            else -> chipGroupFps.check(R.id.chipFps120)
-        }
-        if (p.codec == "h264") {
-            chipGroupCodec.check(R.id.chipCodecH264)
-        } else {
-            chipGroupCodec.check(R.id.chipCodecHevc)
-        }
-        sliderBitrate.value = p.bitrateMbps.toFloat().coerceIn(2f, 50f)
-        renderProfiles(profileStore.loadAll())
     }
 
     private fun pastePairingCodeFromClipboard() {
@@ -258,16 +409,20 @@ class ConnectionFragment : Fragment() {
         val dlgView = layoutInflater.inflate(R.layout.dialog_profile_edit, null)
         val etName = dlgView.findViewById<TextInputEditText>(R.id.etDlgProfileName)
         val etHub = dlgView.findViewById<TextInputEditText>(R.id.etDlgHubAddress)
+        val etDirect = dlgView.findViewById<TextInputEditText>(R.id.etDlgDirectAddress)
         val etHostId = dlgView.findViewById<TextInputEditText>(R.id.etDlgHostId)
         val etFp = dlgView.findViewById<TextInputEditText>(R.id.etDlgCertFingerprint)
+        val etHostFp = dlgView.findViewById<TextInputEditText>(R.id.etDlgHostCertFingerprint)
         val etPass = dlgView.findViewById<TextInputEditText>(R.id.etDlgPassword)
         val etTotp = dlgView.findViewById<TextInputEditText>(R.id.etDlgTotp)
 
         if (existing != null) {
             etName.setText(existing.name)
             etHub.setText(existing.hubAddress)
+            etDirect.setText(existing.directAddress)
             etHostId.setText(existing.hostId)
             etFp.setText(existing.certFingerprint)
+            etHostFp.setText(existing.hostCertFingerprint)
             etPass.setText(existing.password)
             if (existing.id == activeProfile?.id) {
                 etTotp.setText(totpCode)
@@ -285,11 +440,14 @@ class ConnectionFragment : Fragment() {
                     id = existing?.id ?: UUID.randomUUID().toString(),
                     name = name,
                     hubAddress = etHub.text?.toString()?.trim().orEmpty(),
+                    directAddress = etDirect.text?.toString()?.trim().orEmpty(),
                     hostId = etHostId.text?.toString()?.trim().orEmpty().ifEmpty { "default-host" },
                     certFingerprint = etFp.text?.toString()?.trim().orEmpty(),
+                    hostCertFingerprint = etHostFp.text?.toString()?.trim().orEmpty(),
                     password = etPass.text?.toString().orEmpty(),
                     hubSecret = existing?.hubSecret.orEmpty(),
-                    superScreen = chipGroupDisplayMode.checkedChipId == R.id.chipModeExtended,
+                    superScreen = false,
+                    resolution = selectedResolution(),
                     fps = selectedFps(),
                     codec = selectedCodec(),
                     bitrateMbps = sliderBitrate.value.toInt()
@@ -320,17 +478,42 @@ class ConnectionFragment : Fragment() {
         builder.show()
     }
 
+    private fun checkResolutionChip(res: String) {
+        when (normalizeResolutionTier(res)) {
+            "480p" -> chipGroupResolution.check(R.id.chipRes480p)
+            "720p" -> chipGroupResolution.check(R.id.chipRes720p)
+            "2k" -> chipGroupResolution.check(R.id.chipRes2k)
+            else -> chipGroupResolution.check(R.id.chipRes1080p)
+        }
+    }
+
+    private fun checkFpsChip(fps: Int) {
+        when {
+            fps <= 30 -> chipGroupFps.check(R.id.chipFps30)
+            fps <= 60 -> chipGroupFps.check(R.id.chipFps60)
+            fps <= 90 -> chipGroupFps.check(R.id.chipFps90)
+            fps <= 144 -> chipGroupFps.check(R.id.chipFps144)
+            else -> chipGroupFps.check(R.id.chipFps200)
+        }
+    }
+
+    private fun selectedResolution(): String = when (chipGroupResolution.checkedChipId) {
+        R.id.chipRes480p -> "480p"
+        R.id.chipRes720p -> "720p"
+        R.id.chipRes2k -> "2k"
+        else -> "1080p"
+    }
+
     private fun selectedFps(): Int = when (chipGroupFps.checkedChipId) {
-        R.id.chipFps60 -> 60
+        R.id.chipFps30 -> 30
+        R.id.chipFps90 -> 90
         R.id.chipFps144 -> 144
-        else -> 120
+        R.id.chipFps200 -> 200
+        else -> 60
     }
 
     private fun selectedCodec(): String =
-        if (chipGroupCodec.checkedChipId == R.id.chipCodecH264) "h264" else "hevc"
-
-    private fun isExtendedMode(): Boolean =
-        chipGroupDisplayMode.checkedChipId == R.id.chipModeExtended
+        if (chipGroupCodec.checkedChipId == R.id.chipCodecHevc) "hevc" else "h264"
 
     private fun buildConfig(startStream: Boolean = true): ConnectionConfig {
         val p = activeProfile ?: ConnectionProfile(
@@ -343,55 +526,55 @@ class ConnectionFragment : Fragment() {
         val hubHost = parsedHub?.first ?: ""
         val hubPort = parsedHub?.second ?: 21116
         val fp = p.certFingerprint.trim()
-        val dm = resources.displayMetrics
-        val landW = maxOf(dm.widthPixels, dm.heightPixels)
-        val landH = minOf(dm.widthPixels, dm.heightPixels)
-        val appDefaults = AppSettingsStore(requireContext()).load()
-        val scale = appDefaults.secondaryScale.coerceIn(1.0f, 1.5f)
-        val scaledW = ((landW / scale).roundToInt() and 1.inv()).coerceAtLeast(1280)
-        val scaledH = ((landH / scale).roundToInt() and 1.inv()).coerceAtLeast(720)
-        val extended = isExtendedMode()
+        val hostFp = p.hostCertFingerprint.trim().ifEmpty { fp }
+        val (encW, encH) = resolutionTierDimensions(selectedResolution())
         return ConnectionConfig(
             hubHost = hubHost,
             hubPort = hubPort,
-            hubCertSha256 = fp,
+            hubCertSha256 = fp.ifEmpty { hostFp },
             hubSecret = p.hubSecret,
             hostId = p.hostId.trim().ifEmpty { "default-host" },
-            hostCertSha256 = fp,
+            hostCertSha256 = hostFp,
             password = p.password,
             totpCode = totpCode,
-            width = if (extended) scaledW else 0,
-            height = if (extended) scaledH else 0,
+            directHostOverride = p.directAddress.trim(),
+            width = encW,
+            height = encH,
             fps = selectedFps(),
             bitrateKbps = sliderBitrate.value.toInt() * 1000,
             codec = selectedCodec(),
-            superScreen = extended,
-            migrateWindows = appDefaults.migrateWindowsOnExtended,
+            superScreen = false,
+            migrateWindows = false,
             startStreamOnConnect = startStream
         )
     }
 
     private fun startConnect(startStream: Boolean) {
         val p = activeProfile
-        if (p == null || p.hubAddress.isBlank() || p.certFingerprint.isBlank()) {
-            Toast.makeText(requireContext(), "请先粘贴配对码或新增设备（填写裸 IP 与证书指纹）", Toast.LENGTH_SHORT).show()
+        val hasAddr = p != null && (p.hubAddress.isNotBlank() || p.directAddress.isNotBlank())
+        val hasCert = p != null && (p.certFingerprint.isNotBlank() || p.hostCertFingerprint.isNotBlank())
+        if (p == null || !hasAddr || !hasCert) {
+            Toast.makeText(requireContext(), "请先粘贴配对码、局域网直连或新增设备", Toast.LENGTH_SHORT).show()
             showProfileDialog(p)
             return
         }
         val main = requireActivity() as MainActivity
         val cfg = buildConfig(startStream)
-        if (main.connectionManager.connectionState.value == ConnectionState.CONNECTED) {
+        val cm = main.connectionManager
+        if (cm.connectionState.value == ConnectionState.CONNECTED && !cm.isConnectionStale()) {
             if (startStream) {
-                main.connectionManager.sendStreamEnable(true)
-                main.startStreaming(cfg)
+                cm.sendStreamEnable(true)
+                main.startStreaming(cfg, p.id)
             } else {
-                Toast.makeText(requireContext(), "已连接电脑（终端与文件传输已就绪）", Toast.LENGTH_SHORT).show()
+                cm.sendStreamEnable(false)
+                main.openTerminalTab()
             }
             return
         }
         awaitingStreamLaunch = startStream
-        tvLog.text = if (startStream) "正在连接 ${p.name} 并开启串流..." else "正在仅连接 ${p.name}..."
-        main.connectionManager.connect(cfg)
+        awaitingTerminalLaunch = !startStream
+        tvLog.text = if (startStream) "正在连接 ${p.name} 并开启串流..." else "正在仅连接终端 ${p.name}..."
+        cm.connect(cfg)
     }
 
     private fun observeConnection() {
@@ -402,13 +585,13 @@ class ConnectionFragment : Fragment() {
                 when (state) {
                     ConnectionState.DISCONNECTED -> {
                         btnConnect.text = getString(R.string.btn_connect)
-                        btnDisconnect.text = "仅连接（终端 / 文件传输）"
+                        btnDisconnect.text = "仅连接终端（免画面不卡顿）"
                         tvLog.text = "未连接"
                     }
                     ConnectionState.CONNECTING -> {
                         btnConnect.text = getString(R.string.btn_connect)
                         btnDisconnect.text = getString(R.string.btn_disconnect)
-                        tvLog.text = "正在并发探测直连 / 中继通道..."
+                        tvLog.text = "正在并发探测局域网 / IPv6 直连打洞（零中继流量）..."
                     }
                     ConnectionState.AUTHENTICATING -> {
                         btnConnect.text = getString(R.string.btn_connect)
@@ -422,13 +605,19 @@ class ConnectionFragment : Fragment() {
                         tvLog.text = "已连接 ($path)"
                         if (awaitingStreamLaunch) {
                             awaitingStreamLaunch = false
-                            main.startStreaming(buildConfig(true))
+                            awaitingTerminalLaunch = false
+                            main.startStreaming(buildConfig(true), activeProfile?.id)
+                        } else if (awaitingTerminalLaunch) {
+                            awaitingTerminalLaunch = false
+                            main.connectionManager.sendStreamEnable(false)
+                            main.openTerminalTab()
                         }
                     }
                     ConnectionState.ERROR -> {
                         awaitingStreamLaunch = false
+                        awaitingTerminalLaunch = false
                         btnConnect.text = getString(R.string.btn_connect)
-                        btnDisconnect.text = "仅连接（终端 / 文件传输）"
+                        btnDisconnect.text = "仅连接终端（免画面不卡顿）"
                         tvLog.text = "连接失败: ${main.connectionManager.lastError.value ?: "Unknown"}"
                     }
                 }

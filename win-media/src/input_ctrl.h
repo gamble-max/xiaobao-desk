@@ -33,11 +33,12 @@ private:
     void handle_text(const JsonValue& msg);
     void handle_gamepad(const JsonValue& msg);
     void fill_mouse_abs_coords(double nx, double ny, INPUT& in);
+    void move_cursor_exact(double nx, double ny);
     POINT norm_to_screen_px(double nx, double ny);
     void send_inputs_resilient(UINT count, LPINPUT inputs);
 
     std::atomic<bool> view_only_{false};
-    std::atomic<bool> preserve_cursor_{true};
+    std::atomic<bool> preserve_cursor_{false};
     std::atomic<uint64_t> left_click_tick_{0};
     bool remote_drag_active_ = false;
     bool has_saved_cursor_ = false;

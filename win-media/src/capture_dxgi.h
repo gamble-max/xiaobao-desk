@@ -4,8 +4,10 @@
 #include <vector>
 
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
+
+#include "capture_wgc.h"
 
 namespace xb {
 
@@ -32,14 +34,18 @@ public:
     uint32_t DesktopWidth() const { return desktop_w_; }
     uint32_t DesktopHeight() const { return desktop_h_; }
     const std::string& AdapterName() const { return adapter_name_; }
+    LUID AdapterLuid() const { return device_luid_; }
+    const char* CaptureBackendName() const { return use_wgc_ ? "WGC" : "DXGI"; }
 
     ID3D11Device* Device() const { return device_.Get(); }
     ID3D11DeviceContext* Context() const { return context_.Get(); }
 
     // Returns: 1 = new frame, 0 = timeout (cached frame valid if HasFrame()), -1 = error/access_lost
     int AcquireFrame(int timeout_ms, ID3D11Texture2D** out_bgra_tex, bool& out_access_lost);
-    bool HasFrame() const { return has_frame_; }
-    ID3D11Texture2D* LastBgraTexture() const { return cached_bgra_.Get(); }
+    bool HasFrame() const { return use_wgc_ ? wgc_.HasFrame() : has_frame_; }
+    ID3D11Texture2D* LastBgraTexture() const { return use_wgc_ ? wgc_.LastBgraTexture() : cached_bgra_.Get(); }
+    ID3D11Texture2D* CompositeCursorGpu(ID3D11Texture2D* src_bgra);
+    bool ExtractCursorBgra64(HCURSOR hcur, std::vector<uint8_t>& out_bgra, int& out_hot_x, int& out_hot_y);
 
     // GPU BGRA -> NV12 conversion/scaling
     bool ConvertBgraToNv12(ID3D11Texture2D* src_bgra, uint32_t dst_w, uint32_t dst_h, ID3D11Texture2D** out_nv12_tex);
@@ -51,22 +57,42 @@ private:
     struct OutputEntry {
         uint32_t adapter_idx = 0;
         uint32_t output_idx = 0;
+        LUID adapter_luid{};
+        HMONITOR hmonitor = nullptr;
         std::wstring device_name;
         RECT rect{0, 0, 1920, 1080};
         std::string adapter_name;
     };
 
     std::vector<OutputEntry> enumerate_outputs() const;
-    bool create_device_for_adapter(uint32_t adapter_idx, std::string& err);
+    bool create_high_perf_device(std::string& err, const LUID* preferred_luid = nullptr);
     bool ensure_video_processor(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h);
+    bool ensure_cursor_pipeline();
+    bool update_cursor_texture(HCURSOR hcur);
 
-    uint32_t current_adapter_idx_ = 0xFFFFFFFF;
+    LUID device_luid_{};
     bool adapter_changed_ = false;
+    bool use_wgc_ = false;
+    CaptureWgc wgc_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dupl_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cached_bgra_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> composited_bgra_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> composited_rtv_;
+    ID3D11Texture2D* vp_in_tex_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cursor_tex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursor_srv_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> cursor_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_ps_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> cursor_sampler_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> cursor_blend_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> cursor_rast_;
+    HCURSOR cached_hcursor_ = nullptr;
+    int cursor_hot_x_ = 0;
+    int cursor_hot_y_ = 0;
+    bool cursor_tex_valid_ = false;
 
     // Video processor for GPU BGRA -> NV12 + scaling
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_dev_;

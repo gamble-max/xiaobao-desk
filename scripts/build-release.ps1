@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds XiaobaoDesk v1.5.0 turnkey artifacts (XiaobaoDesk-Setup.exe, XiaobaoDesk.apk, xb-hub-linux-amd64/arm64) into dist/.
+    Builds XiaobaoDesk v2.0.0 turnkey artifacts (XiaobaoDesk-Setup.exe, XiaobaoDesk.apk, xb-hub-linux-amd64/arm64) into dist/.
 #>
 [CmdletBinding()]
 param(
@@ -17,6 +17,10 @@ $goExe = (Get-Command go -ErrorAction SilentlyContinue | Select-Object -ExpandPr
 if (-not $goExe) {
     $localGo = Join-Path $rootDir '.toolchains\go\bin\go.exe'
     if (Test-Path $localGo) { $goExe = $localGo }
+}
+if (-not $goExe) {
+    $siblingGo = Join-Path (Split-Path -Parent $rootDir) 'xiaobao-desk\.toolchains\go\bin\go.exe'
+    if (Test-Path $siblingGo) { $goExe = $siblingGo }
 }
 if (-not $goExe) { throw "Go toolchain not found in PATH." }
 
@@ -42,13 +46,21 @@ Pop-Location
 Write-Host "[3/5] Building xb-media-core.exe..."
 & cmd.exe /c "cd /d `"$(Join-Path $rootDir 'win-media')`" && call build.bat"
 if ($LASTEXITCODE -ne 0) { throw "xb-media-core.exe build failed" }
-Move-Item -Force (Join-Path $distDir 'xb-media-core.exe') (Join-Path $stageDir 'xb-media-core.exe')
+Copy-Item -Force (Join-Path $distDir 'xb-media-core.exe') (Join-Path $stageDir 'xb-media-core.exe')
+if (Test-Path (Join-Path $distDir 'xb-unlock.exe')) {
+    Copy-Item -Force (Join-Path $distDir 'xb-unlock.exe') (Join-Path $stageDir 'xb-unlock.exe')
+}
+Copy-Item -Force (Join-Path $stageDir 'xb-hub.exe') (Join-Path $distDir 'xb-hub.exe')
+Copy-Item -Force (Join-Path $stageDir 'xb-host.exe') (Join-Path $distDir 'xb-host.exe')
 
 Write-Host "[4/5] Packaging XiaobaoDesk.exe & XiaobaoDesk-Setup.exe..."
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
-& $csc /nologo /target:winexe /r:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll /out:(Join-Path $stageDir 'XiaobaoDesk.exe') (Join-Path $rootDir 'win-installer\ControlPanelProgram.cs')
+$outConsole = Join-Path $stageDir 'XiaobaoDesk.exe'
+$srcConsole = Join-Path $rootDir 'win-installer\ControlPanelProgram.cs'
+& $csc /nologo /target:winexe /r:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll "/out:$outConsole" "$srcConsole"
 if ($LASTEXITCODE -ne 0) { throw "XiaobaoDesk.exe build failed" }
+Copy-Item -Force $outConsole (Join-Path $distDir 'XiaobaoDesk.exe')
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $tmpVdd = Join-Path $distDir '_tmp_vdd'
@@ -65,7 +77,10 @@ $payloadZip = Join-Path $distDir '_payload.zip'
 Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip)
 
-& $csc /nologo /target:winexe /win32manifest:(Join-Path $rootDir 'win-installer\setup.manifest') /r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll /resource:"$payloadZip,XiaobaoDeskSetup.payload.zip" /out:(Join-Path $distDir 'XiaobaoDesk-Setup.exe') (Join-Path $rootDir 'win-installer\SetupProgram.cs')
+$manifestPath = Join-Path $rootDir 'win-installer\setup.manifest'
+$outSetup = Join-Path $distDir 'XiaobaoDesk-Setup.exe'
+$srcSetup = Join-Path $rootDir 'win-installer\SetupProgram.cs'
+& $csc /nologo /target:winexe "/win32manifest:$manifestPath" /r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll "/resource:$payloadZip,XiaobaoDeskSetup.payload.zip" "/out:$outSetup" "$srcSetup"
 if ($LASTEXITCODE -ne 0) { throw "XiaobaoDesk-Setup.exe build failed" }
 
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir, $tmpVdd, $tmpNef, $payloadZip

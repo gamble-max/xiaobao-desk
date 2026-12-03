@@ -11,8 +11,8 @@ android {
         applicationId = "com.xiaobao.desk"
         minSdk = 26
         targetSdk = 34
-        versionCode = 160
-        versionName = "1.6.0"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     buildTypes {

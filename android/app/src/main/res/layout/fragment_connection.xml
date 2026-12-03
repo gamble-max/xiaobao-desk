@@ -12,6 +12,108 @@
         android:orientation="vertical"
         android:padding="16dp">
 
+        <!-- 1-Tap Clipboard Import Banner -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardClipboardImportBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="@color/xb_bg_surface_elevated"
+            app:cardCornerRadius="12dp"
+            app:strokeColor="@color/xb_primary"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="12dp">
+
+                <TextView
+                    android:id="@+id/tvClipboardBannerTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="检测到剪贴板中有电脑配对码"
+                    android:textColor="@color/xb_text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnImportFromBanner"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="12dp"
+                    android:text="一键导入"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- LAN Auto-Discovery Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardLanDiscovery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:cardBackgroundColor="@color/xb_bg_surface"
+            app:cardCornerRadius="14dp"
+            app:strokeColor="@color/xb_border_subtle"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="局域网发现"
+                        android:textColor="@color/xb_text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnRefreshLan"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="12dp"
+                        android:text="刷新附近电脑"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/llDiscoveredHosts"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:id="@+id/tvLanEmptyHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingVertical="6dp"
+                    android:text="正在扫描同一 Wi-Fi 下的 XiaobaoDesk 电脑..."
+                    android:textColor="@color/xb_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <!-- Saved Devices Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
@@ -84,65 +186,6 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Upfront Display Mode Card -->
-        <com.google.android.material.card.MaterialCardView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            app:cardBackgroundColor="@color/xb_bg_surface"
-            app:cardCornerRadius="14dp"
-            app:strokeColor="@color/xb_border_subtle"
-            app:strokeWidth="1dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="显示模式"
-                    android:textColor="@color/xb_text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <com.google.android.material.chip.ChipGroup
-                    android:id="@+id/chipGroupDisplayMode"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    app:selectionRequired="true"
-                    app:singleSelection="true">
-
-                    <com.google.android.material.chip.Chip
-                        android:id="@+id/chipModeMirror"
-                        style="@style/Widget.Material3.Chip.Filter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:text="镜像模式（原比例不拉伸）" />
-
-                    <com.google.android.material.chip.Chip
-                        android:id="@+id/chipModeExtended"
-                        style="@style/Widget.Material3.Chip.Filter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="无线副屏（本机分辨率）" />
-                </com.google.android.material.chip.ChipGroup>
-
-                <TextView
-                    android:id="@+id/tvDisplayModeHint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="保持电脑原屏幕比例居中显示，不拉伸、不改动主屏分辨率。"
-                    android:textColor="@color/xb_text_secondary"
-                    android:textSize="12sp" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
         <!-- Display & Stream Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
@@ -168,11 +211,57 @@
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
+                <!-- Resolution Chips -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="清晰度"
+                    android:textColor="@color/xb_text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/chipGroupResolution"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipRes480p"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="480p" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipRes720p"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="720p" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipRes1080p"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="1080p" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipRes2k"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="2K" />
+                </com.google.android.material.chip.ChipGroup>
+
                 <!-- FPS Chips -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginTop="8dp"
                     android:text="@string/label_fps"
                     android:textColor="@color/xb_text_secondary"
                     android:textSize="12sp" />
@@ -185,19 +274,26 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/chipFps30"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="30 FPS" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipFps60"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:checked="true"
                         android:text="60 FPS" />
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipFps120"
+                        android:id="@+id/chipFps90"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:text="120 FPS" />
+                        android:text="90 FPS" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chipFps144"
@@ -205,6 +301,13 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="144 FPS" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipFps200"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="200 FPS" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <!-- Codec Chips -->
@@ -224,19 +327,19 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipCodecHevc"
-                        style="@style/Widget.Material3.Chip.Filter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:text="H.265 (HEVC)" />
-
-                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipCodecH264"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="H.264 (AVC)" />
+                        android:checked="true"
+                        android:text="H.264 (推荐)" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCodecHevc"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="H.265 (HEVC)" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <!-- Bitrate Slider -->
@@ -259,7 +362,7 @@
                         android:id="@+id/tvBitrateValue"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="12 Mbps"
+                        android:text="6 Mbps"
                         android:textColor="@color/xb_primary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
@@ -269,10 +372,10 @@
                     android:id="@+id/sliderBitrate"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:stepSize="2"
-                    android:value="12"
+                    android:stepSize="1"
+                    android:value="6"
                     android:valueFrom="2"
-                    android:valueTo="50" />
+                    android:valueTo="32" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

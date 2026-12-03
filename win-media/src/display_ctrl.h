@@ -1,14 +1,18 @@
 #pragma once
+
+#include <windows.h>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 namespace xb {
+
+struct DisplayModeInfo {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t hz = 0;
+};
 
 class DisplayCtrl {
 public:
@@ -18,44 +22,27 @@ public:
     DisplayCtrl(const DisplayCtrl&) = delete;
     DisplayCtrl& operator=(const DisplayCtrl&) = delete;
 
-    bool CaptureOriginalMode();
-    bool SetSuperScreen(uint32_t width, uint32_t height, uint32_t hz, bool enable, std::string& err);
-    bool RestoreOriginalMode();
-    static void ForceDetachVirtualDisplaysAndRescueWindows();
-    void MigrateWindowsToSecondary();
-    void RestoreMigratedWindows();
-
-    bool IsModified() const { return modified_; }
-    bool TopologyExtended() const { return topology_extended_; }
-    bool HasSecondaryDisplay() const { return has_secondary_; }
-    const std::wstring& TargetDevice() const { return target_device_; }
-    uint32_t OriginalWidth() const { return orig_saved_ ? orig_mode_.dmPelsWidth : 0; }
-    uint32_t OriginalHeight() const { return orig_saved_ ? orig_mode_.dmPelsHeight : 0; }
-    uint32_t OriginalHz() const { return orig_saved_ ? orig_mode_.dmDisplayFrequency : 0; }
+    std::string QueryStateJson();
+    bool Apply(int req_w, int req_h, int req_scale, bool match_aspect, double aspect, std::string& err);
+    bool Restore();
 
 private:
-    std::wstring find_target_display(bool& is_physical_primary) const;
-    std::wstring find_unattached_virtual_display() const;
-    void save_topology_once();
+    bool queryPrimaryInfoUnlocked(std::wstring& outDevName,
+                                  DEVMODEW& outCurDm,
+                                  int& outCurScale,
+                                  std::vector<DisplayModeInfo>& outModes,
+                                  std::vector<int>& outScales);
+    bool findPrimaryPathSource(const std::wstring& devName, LUID& outAdapterId, uint32_t& outSourceId);
+    bool getDpiScaleRel(const std::wstring& devName, int& minRel, int& curRel, int& maxRel);
+    bool setDpiScaleRel(const std::wstring& devName, int scaleRel);
 
-    DEVMODEW orig_mode_{};
-    std::wstring target_device_;
-    std::wstring saved_device_;
-    bool orig_saved_ = false;
+    std::mutex mu_;
     bool modified_ = false;
-    bool topology_extended_ = false;
-    bool attached_virtual_ = false;
-    bool orig_topology_saved_ = false;
-    bool has_secondary_ = false;
-    struct SavedWindowInfo {
-        HWND hwnd = nullptr;
-        WINDOWPLACEMENT wp{};
-        bool was_zoomed = false;
-    };
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> orig_paths_;
-    std::vector<DISPLAYCONFIG_MODE_INFO> orig_modes_;
-    std::vector<SavedWindowInfo> migrated_windows_;
+    bool res_modified_ = false;
+    bool dpi_modified_ = false;
+    std::wstring orig_dev_;
+    DEVMODEW orig_dm_{};
+    int orig_scale_ = 0;
 };
 
 } // namespace xb

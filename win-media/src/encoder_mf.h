@@ -41,6 +41,7 @@ public:
               std::string& err);
 
     void Shutdown();
+    bool UpdateBitrate(uint32_t bitrate_kbps);
 
     bool EncodeTexture(ID3D11Texture2D* nv12_tex,
                        uint64_t pts_us,
@@ -56,6 +57,7 @@ public:
     bool IsHardware() const { return is_hardware_; }
     bool UsesD3D11Input() const { return use_d3d11_; }
     const std::string& EncoderName() const { return encoder_name_; }
+    const std::string& LastHwError() const { return last_hw_err_; }
     VideoCodec Codec() const { return codec_; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
@@ -63,7 +65,7 @@ public:
     uint32_t BitrateKbps() const { return bitrate_kbps_; }
 
 private:
-    bool try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, bool hw);
+    bool try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, bool hw, bool require_d3d11);
     bool submit_sample(IMFSample* sample, uint64_t pts_us, std::vector<EncodedFrame>& out_frames);
     bool pull_output(std::vector<EncodedFrame>& out_frames);
     uint8_t inspect_annexb_flags(const uint8_t* data, size_t len, bool clean_point) const;
@@ -82,6 +84,7 @@ private:
     uint32_t fps_ = 60;
     uint32_t bitrate_kbps_ = 8000;
     std::string encoder_name_;
+    std::string last_hw_err_;
 
     Microsoft::WRL::ComPtr<IMFTransform> mft_;
     Microsoft::WRL::ComPtr<IMFMediaEventGenerator> event_gen_;

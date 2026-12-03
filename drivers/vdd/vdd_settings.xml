@@ -4,7 +4,7 @@
         <count>0</count>
     </monitors>
     <gpu>
-        <friendlyname>Intel(R) UHD Graphics</friendlyname>
+        <friendlyname>default</friendlyname>
     </gpu>
     <global>
         <g_refresh_rate>60</g_refresh_rate>
@@ -17,14 +17,19 @@
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
+            <width>1920</width>
+            <height>864</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
             <width>2000</width>
             <height>900</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>2088</width>
-            <height>940</height>
-            <refresh_rate>60</refresh_rate>
+            <width>2000</width>
+            <height>900</height>
+            <refresh_rate>120</refresh_rate>
         </resolution>
         <resolution>
             <width>2160</width>
@@ -32,9 +37,39 @@
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>2240</width>
-            <height>1008</height>
+            <width>2160</width>
+            <height>972</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2400</width>
+            <height>1080</height>
             <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2400</width>
+            <height>1080</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1200</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1200</height>
+            <refresh_rate>120</refresh_rate>
         </resolution>
         <resolution>
             <width>2560</width>
@@ -42,29 +77,19 @@
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>1920</width>
-            <height>886</height>
+            <width>2560</width>
+            <height>1440</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>2000</width>
-            <height>922</height>
+            <width>2560</width>
+            <height>1600</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>1920</width>
-            <height>1080</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2048</width>
-            <height>1280</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2400</width>
-            <height>1080</height>
-            <refresh_rate>60</refresh_rate>
+            <width>2560</width>
+            <height>1600</height>
+            <refresh_rate>120</refresh_rate>
         </resolution>
     </resolutions>
     <options>

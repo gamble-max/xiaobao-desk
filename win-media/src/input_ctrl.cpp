@@ -82,40 +82,62 @@ POINT InputCtrl::norm_to_screen_px(double nx, double ny) {
     };
 }
 
+static RECT get_physical_virtual_desktop_rect() {
+    struct VirtCtx {
+        RECT bounds{};
+        bool any = false;
+    } vctx;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hmon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* ctx = reinterpret_cast<VirtCtx*>(lp);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hmon, &mi)) {
+            if (!ctx->any) {
+                ctx->bounds = mi.rcMonitor;
+                ctx->any = true;
+            } else {
+                ctx->bounds.left = std::min(ctx->bounds.left, mi.rcMonitor.left);
+                ctx->bounds.top = std::min(ctx->bounds.top, mi.rcMonitor.top);
+                ctx->bounds.right = std::max(ctx->bounds.right, mi.rcMonitor.right);
+                ctx->bounds.bottom = std::max(ctx->bounds.bottom, mi.rcMonitor.bottom);
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&vctx));
+    if (vctx.any && vctx.bounds.right > vctx.bounds.left && vctx.bounds.bottom > vctx.bounds.top) {
+        return vctx.bounds;
+    }
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    return RECT{ vx, vy, vx + vw, vy + vh };
+}
+
 void InputCtrl::fill_mouse_abs_coords(double nx, double ny, INPUT& in) {
     nx = std::clamp(nx, 0.0, 1.0);
     ny = std::clamp(ny, 0.0, 1.0);
 
-    RECT tr{};
-    bool use_tr = false;
-    {
-        std::lock_guard<std::mutex> lk(rect_mu_);
-        tr = target_rect_;
-        use_tr = has_target_rect_;
-    }
+    POINT pt = norm_to_screen_px(nx, ny);
+    RECT vrect = get_physical_virtual_desktop_rect();
+    LONG vw = std::max<LONG>(2, vrect.right - vrect.left);
+    LONG vh = std::max<LONG>(2, vrect.bottom - vrect.top);
 
     in.type = INPUT_MOUSE;
-    if (use_tr) {
-        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if (vw > 1 && vh > 1) {
-            double tw = static_cast<double>(tr.right - tr.left);
-            double th = static_cast<double>(tr.bottom - tr.top);
-            double px = static_cast<double>(tr.left) + nx * std::max(1.0, tw - 1.0);
-            double py = static_cast<double>(tr.top) + ny * std::max(1.0, th - 1.0);
-            in.mi.dx = norm_to_abs((px - vx) / static_cast<double>(vw - 1));
-            in.mi.dy = norm_to_abs((py - vy) / static_cast<double>(vh - 1));
-        } else {
-            in.mi.dx = norm_to_abs(nx);
-            in.mi.dy = norm_to_abs(ny);
-        }
-    } else {
-        in.mi.dx = norm_to_abs(nx);
-        in.mi.dy = norm_to_abs(ny);
-    }
+    in.mi.dx = norm_to_abs(static_cast<double>(pt.x - vrect.left) / static_cast<double>(vw - 1));
+    in.mi.dy = norm_to_abs(static_cast<double>(pt.y - vrect.top) / static_cast<double>(vh - 1));
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+}
+
+void InputCtrl::move_cursor_exact(double nx, double ny) {
+    POINT pt = norm_to_screen_px(nx, ny);
+    if (!SetCursorPos(pt.x, pt.y)) {
+        AttachInputDesktop();
+        SetCursorPos(pt.x, pt.y);
+    }
+    INPUT in{};
+    fill_mouse_abs_coords(nx, ny, in);
+    send_inputs_resilient(1, &in);
 }
 
 void InputCtrl::HandleInputJson(const JsonValue& msg) {
@@ -126,9 +148,7 @@ void InputCtrl::HandleInputJson(const JsonValue& msg) {
         if (preserve_cursor_.load() && !remote_drag_active_ && !msg.get_bool("force", false)) {
             return;
         }
-        INPUT in{};
-        fill_mouse_abs_coords(msg.get_double("x", 0.5), msg.get_double("y", 0.5), in);
-        send_inputs_resilient(1, &in);
+        move_cursor_exact(msg.get_double("x", 0.5), msg.get_double("y", 0.5));
     } else if (type == "mouse_click") {
         const std::string btn = msg.get_string("button", "left");
         double nx = msg.get_double("x", 0.5);
@@ -140,9 +160,7 @@ void InputCtrl::HandleInputJson(const JsonValue& msg) {
             restore_prev = (GetCursorPos(&prev) != FALSE);
         }
 
-        INPUT mv{};
-        fill_mouse_abs_coords(nx, ny, mv);
-        send_inputs_resilient(1, &mv);
+        move_cursor_exact(nx, ny);
 
         DWORD down_flag = MOUSEEVENTF_LEFTDOWN;
         DWORD up_flag = MOUSEEVENTF_LEFTUP;
@@ -183,9 +201,7 @@ void InputCtrl::HandleInputJson(const JsonValue& msg) {
             remote_drag_active_ = true;
         }
         if (has_xy) {
-            INPUT mv{};
-            fill_mouse_abs_coords(msg.get_double("x", 0.5), msg.get_double("y", 0.5), mv);
-            send_inputs_resilient(1, &mv);
+            move_cursor_exact(msg.get_double("x", 0.5), msg.get_double("y", 0.5));
         }
 
         INPUT in{};
@@ -291,6 +307,17 @@ void InputCtrl::HandleInputJson(const JsonValue& msg) {
         handle_gamepad(msg);
     } else if (type == "touch") {
         handle_touch(msg);
+    } else if (type == "mouse_rel") {
+        const int dx = static_cast<int>(msg.get_int("dx", 0));
+        const int dy = static_cast<int>(msg.get_int("dy", 0));
+        if (dx != 0 || dy != 0) {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dx = dx;
+            in.mi.dy = dy;
+            in.mi.dwFlags = MOUSEEVENTF_MOVE;
+            send_inputs_resilient(1, &in);
+        }
     }
 }
 

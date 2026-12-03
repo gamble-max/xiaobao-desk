@@ -12,7 +12,7 @@
         android:orientation="vertical"
         android:padding="16dp">
 
-        <!-- Default Display & Input Card -->
+        <!-- Default Mirror & Input Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -32,99 +32,139 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="10dp"
-                    android:text="默认显示与操控偏好"
+                    android:text="镜像与操控默认偏好"
                     android:textColor="@color/xb_text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swDefaultSuperScreen"
-                    android:layout_width="match_parent"
+                <TextView
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="默认使用无线副屏模式（关闭则为原比例镜像）"
-                    android:textColor="@color/xb_text_primary" />
+                    android:layout_marginTop="2dp"
+                    android:text="默认触屏操控模式"
+                    android:textColor="@color/xb_text_secondary"
+                    android:textSize="12sp" />
 
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swDefaultVirtualMouse"
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/cgSettingsTouchMode"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="8dp"
-                    android:text="默认使用 UU 虚拟鼠标（关闭则为直触手势）"
-                    android:textColor="@color/xb_text_primary" />
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
 
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swPreserveCursor"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="不抢占电脑原物理鼠标光标（推荐）"
-                    android:textColor="@color/xb_text_primary" />
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetModeMouseMap"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="触屏鼠控" />
 
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swMigrateWindows"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="无线副屏连接后自动将窗口与焦点移至副屏"
-                    android:textColor="@color/xb_text_primary" />
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetModeNativeTouch"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="原生触屏" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetModeTrackpad"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="虚拟触控板" />
+                </com.google.android.material.chip.ChipGroup>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/swAutoHideToolbar"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="8dp"
-                    android:text="串流顶部数据与设置栏无操作 4 秒后自动收起"
+                    android:text="顶部状态栏无操作 8 秒后自动收起"
                     android:textColor="@color/xb_text_primary" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="鼠标灵敏度（DPI 倍率）"
+                        android:textColor="@color/xb_text_secondary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/tvSettingsMouseSensitivity"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="1.2x"
+                        android:textColor="@color/xb_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <com.google.android.material.slider.Slider
+                    android:id="@+id/sliderSettingsMouseSensitivity"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="4dp"
+                    android:stepSize="0.1"
+                    android:value="1.2"
+                    android:valueFrom="0.5"
+                    android:valueTo="3.0" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="无线副屏触控缩放（放大桌面控件方便点按）"
+                    android:text="默认清晰度"
                     android:textColor="@color/xb_text_secondary"
                     android:textSize="12sp" />
 
                 <com.google.android.material.chip.ChipGroup
-                    android:id="@+id/cgSecondaryScale"
+                    android:id="@+id/cgSettingsResolution"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     app:selectionRequired="true"
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipScale100"
+                        android:id="@+id/chipSetRes480p"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="1.0x 原始" />
+                        android:text="480p" />
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipScale115"
+                        android:id="@+id/chipSetRes720p"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="1.15x" />
+                        android:text="720p" />
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipScale120"
+                        android:id="@+id/chipSetRes1080p"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="1.20x 推荐" />
+                        android:text="1080p" />
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipScale125"
+                        android:id="@+id/chipSetRes2k"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="1.25x" />
+                        android:text="2K" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginTop="8dp"
                     android:text="默认帧率"
                     android:textColor="@color/xb_text_secondary"
                     android:textSize="12sp" />
@@ -137,6 +177,13 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetFps30"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="30 FPS" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipSetFps60"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
@@ -144,11 +191,11 @@
                         android:text="60 FPS" />
 
                     <com.google.android.material.chip.Chip
-                        android:id="@+id/chipSetFps120"
+                        android:id="@+id/chipSetFps90"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="120 FPS" />
+                        android:text="90 FPS" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chipSetFps144"
@@ -156,6 +203,13 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="144 FPS" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetFps200"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="200 FPS" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <TextView
@@ -174,18 +228,18 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/chipSetH264"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="H.264 (推荐)" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipSetHevc"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="H.265 (HEVC)" />
-
-                    <com.google.android.material.chip.Chip
-                        android:id="@+id/chipSetH264"
-                        style="@style/Widget.Material3.Chip.Filter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="H.264 (AVC)" />
                 </com.google.android.material.chip.ChipGroup>
 
                 <LinearLayout
@@ -206,7 +260,7 @@
                         android:id="@+id/tvSettingsBitrate"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="12 Mbps"
+                        android:text="6 Mbps"
                         android:textColor="@color/xb_primary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
@@ -216,64 +270,14 @@
                     android:id="@+id/sliderSettingsBitrate"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:stepSize="2"
-                    android:value="12"
+                    android:stepSize="1"
+                    android:value="6"
                     android:valueFrom="2"
-                    android:valueTo="50" />
+                    android:valueTo="32" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Audio & Host Screen Card -->
-        <com.google.android.material.card.MaterialCardView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            app:cardBackgroundColor="@color/xb_bg_surface"
-            app:cardCornerRadius="14dp"
-            app:strokeColor="@color/xb_border_subtle"
-            app:strokeWidth="1dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="10dp"
-                    android:text="主屏声音与防窥默认"
-                    android:textColor="@color/xb_text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swMuteHostOnStream"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="串流后默认静音电脑主屏扬声器"
-                    android:textColor="@color/xb_text_primary" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swPrivacyOnStream"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:text="串流后默认开启电脑主屏息屏防窥"
-                    android:textColor="@color/xb_text_primary" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/swAutoLockOnExit"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="退出串流时自动锁定电脑屏幕"
-                    android:textColor="@color/xb_text_primary" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- Peripherals, IME & Clipboard Card -->
+        <!-- Peripherals, Audio, IME & Clipboard Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -293,7 +297,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="10dp"
-                    android:text="外设、输入法与剪贴板"
+                    android:text="外设、声音与剪贴板"
                     android:textColor="@color/xb_text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -303,7 +307,15 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="8dp"
-                    android:text="自动检测并接入蓝牙/外接键鼠与手柄"
+                    android:text="自动检测并直通蓝牙/USB 键鼠与手柄"
+                    android:textColor="@color/xb_text_primary" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swMuteHostOnStream"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:text="连接时将原设备静音"
                     android:textColor="@color/xb_text_primary" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
@@ -311,14 +323,30 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="8dp"
-                    android:text="无外接键盘时点击输入框自动呼出手机输入法"
+                    android:text="无外接键盘时点击输入框自动呼出输入法"
                     android:textColor="@color/xb_text_primary" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/swClipboardSync"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
                     android:text="开启电脑与手机双向剪贴板同步"
+                    android:textColor="@color/xb_text_primary" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swPrivacyScreenOnStream"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:text="连接设备时默认开启隐私黑屏"
+                    android:textColor="@color/xb_text_primary" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swAutoLockOnDisconnect"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="退出或断开串流时自动锁定电脑"
                     android:textColor="@color/xb_text_primary" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -329,7 +357,7 @@
             android:layout_height="wrap_content"
             android:gravity="center"
             android:paddingVertical="8dp"
-            android:text="当前版本: XiaobaoDesk v1.5.0 (Build 6)"
+            android:text="当前版本: XiaobaoDesk v2.0.0"
             android:textColor="@color/xb_text_muted"
             android:textSize="12sp" />
     </LinearLayout>

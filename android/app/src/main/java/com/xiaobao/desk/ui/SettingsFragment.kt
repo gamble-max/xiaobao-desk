@@ -10,10 +10,28 @@ import com.google.android.material.chip.ChipGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.xiaobao.desk.R
+import com.xiaobao.desk.core.normalizeResolutionTier
+import com.xiaobao.desk.core.normalizeTouchMode
 
 class SettingsFragment : Fragment() {
 
     private lateinit var store: AppSettingsStore
+    private lateinit var cgTouchMode: ChipGroup
+    private lateinit var swAutoHideToolbar: MaterialSwitch
+    private lateinit var sliderMouseSens: Slider
+    private lateinit var tvMouseSens: TextView
+    private lateinit var cgResolution: ChipGroup
+    private lateinit var cgFps: ChipGroup
+    private lateinit var cgCodec: ChipGroup
+    private lateinit var sliderBitrate: Slider
+    private lateinit var tvBitrate: TextView
+    private lateinit var swMute: MaterialSwitch
+    private lateinit var swPeripherals: MaterialSwitch
+    private lateinit var swIme: MaterialSwitch
+    private lateinit var swClip: MaterialSwitch
+    private lateinit var swPrivacy: MaterialSwitch
+    private lateinit var swAutoLock: MaterialSwitch
+    private var bindingUi = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -24,95 +42,75 @@ class SettingsFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         store = AppSettingsStore(requireContext())
-        val s = store.load()
 
-        val swSuper = view.findViewById<MaterialSwitch>(R.id.swDefaultSuperScreen)
-        val swVMouse = view.findViewById<MaterialSwitch>(R.id.swDefaultVirtualMouse)
-        val swPreserveCursor = view.findViewById<MaterialSwitch>(R.id.swPreserveCursor)
-        val swMigrateWindows = view.findViewById<MaterialSwitch>(R.id.swMigrateWindows)
-        val swAutoHideToolbar = view.findViewById<MaterialSwitch>(R.id.swAutoHideToolbar)
-        val cgSecondaryScale = view.findViewById<ChipGroup>(R.id.cgSecondaryScale)
-        val cgFps = view.findViewById<ChipGroup>(R.id.cgSettingsFps)
-        val cgCodec = view.findViewById<ChipGroup>(R.id.cgSettingsCodec)
-        val sliderBitrate = view.findViewById<Slider>(R.id.sliderSettingsBitrate)
-        val tvBitrate = view.findViewById<TextView>(R.id.tvSettingsBitrate)
-        val swMute = view.findViewById<MaterialSwitch>(R.id.swMuteHostOnStream)
-        val swPrivacy = view.findViewById<MaterialSwitch>(R.id.swPrivacyOnStream)
-        val swAutoLock = view.findViewById<MaterialSwitch>(R.id.swAutoLockOnExit)
-        val swPeripherals = view.findViewById<MaterialSwitch>(R.id.swAutoPeripherals)
-        val swIme = view.findViewById<MaterialSwitch>(R.id.swAutoIme)
-        val swClip = view.findViewById<MaterialSwitch>(R.id.swClipboardSync)
+        cgTouchMode = view.findViewById(R.id.cgSettingsTouchMode)
+        swAutoHideToolbar = view.findViewById(R.id.swAutoHideToolbar)
+        sliderMouseSens = view.findViewById(R.id.sliderSettingsMouseSensitivity)
+        tvMouseSens = view.findViewById(R.id.tvSettingsMouseSensitivity)
+        cgResolution = view.findViewById(R.id.cgSettingsResolution)
+        cgFps = view.findViewById(R.id.cgSettingsFps)
+        cgCodec = view.findViewById(R.id.cgSettingsCodec)
+        sliderBitrate = view.findViewById(R.id.sliderSettingsBitrate)
+        tvBitrate = view.findViewById(R.id.tvSettingsBitrate)
+        swMute = view.findViewById(R.id.swMuteHostOnStream)
+        swPeripherals = view.findViewById(R.id.swAutoPeripherals)
+        swIme = view.findViewById(R.id.swAutoIme)
+        swClip = view.findViewById(R.id.swClipboardSync)
+        swPrivacy = view.findViewById(R.id.swPrivacyScreenOnStream)
+        swAutoLock = view.findViewById(R.id.swAutoLockOnDisconnect)
 
-        swSuper.isChecked = s.defaultSuperScreen
-        swVMouse.isChecked = s.defaultVirtualMouse
-        swPreserveCursor.isChecked = s.preserveHostCursor
-        swMigrateWindows.isChecked = s.migrateWindowsOnExtended
-        swAutoHideToolbar.isChecked = s.autoHideToolbar
-        cgSecondaryScale.check(
-            when {
-                s.secondaryScale <= 1.05f -> R.id.chipScale100
-                s.secondaryScale <= 1.17f -> R.id.chipScale115
-                s.secondaryScale <= 1.22f -> R.id.chipScale120
-                else -> R.id.chipScale125
-            }
-        )
-        cgFps.check(
-            when (s.defaultFps) {
-                60 -> R.id.chipSetFps60
-                144 -> R.id.chipSetFps144
-                else -> R.id.chipSetFps120
-            }
-        )
-        cgCodec.check(if (s.defaultCodec == "h264") R.id.chipSetH264 else R.id.chipSetHevc)
-        sliderBitrate.value = s.defaultBitrateMbps.toFloat().coerceIn(2f, 50f)
-        tvBitrate.text = "${sliderBitrate.value.toInt()} Mbps"
-        swMute.isChecked = s.muteHostOnStream
-        swPrivacy.isChecked = s.privacyScreenOnStream
-        swAutoLock.isChecked = s.autoLockOnDisconnect
-        swPeripherals.isChecked = s.autoConnectPeripherals
-        swIme.isChecked = s.autoShowIme
-        swClip.isChecked = s.clipboardSync
+        bindFromStore()
 
         fun persist() {
+            if (bindingUi) return
+            val touchMode = when (cgTouchMode.checkedChipId) {
+                R.id.chipSetModeNativeTouch -> "native_touch"
+                R.id.chipSetModeTrackpad -> "trackpad"
+                else -> "mouse_map"
+            }
+            val resolution = when (cgResolution.checkedChipId) {
+                R.id.chipSetRes480p -> "480p"
+                R.id.chipSetRes720p -> "720p"
+                R.id.chipSetRes2k -> "2k"
+                else -> "1080p"
+            }
             val fps = when (cgFps.checkedChipId) {
-                R.id.chipSetFps60 -> 60
+                R.id.chipSetFps30 -> 30
+                R.id.chipSetFps90 -> 90
                 R.id.chipSetFps144 -> 144
-                else -> 120
+                R.id.chipSetFps200 -> 200
+                else -> 60
             }
-            val scale = when (cgSecondaryScale.checkedChipId) {
-                R.id.chipScale100 -> 1.00f
-                R.id.chipScale115 -> 1.15f
-                R.id.chipScale125 -> 1.25f
-                else -> 1.20f
-            }
-            val codec = if (cgCodec.checkedChipId == R.id.chipSetH264) "h264" else "hevc"
+            val codec = if (cgCodec.checkedChipId == R.id.chipSetHevc) "hevc" else "h264"
+            val prev = store.load()
             store.save(
-                AppSettings(
-                    defaultSuperScreen = swSuper.isChecked,
-                    defaultVirtualMouse = swVMouse.isChecked,
+                prev.copy(
+                    defaultVirtualMouse = touchMode == "trackpad",
+                    defaultTouchMode = touchMode,
+                    defaultResolution = resolution,
+                    localDynamicCursor = false,
                     defaultFps = fps,
                     defaultCodec = codec,
                     defaultBitrateMbps = sliderBitrate.value.toInt(),
-                    secondaryScale = scale,
-                    preserveHostCursor = swPreserveCursor.isChecked,
-                    migrateWindowsOnExtended = swMigrateWindows.isChecked,
+                    mouseSensitivity = sliderMouseSens.value.coerceIn(0.5f, 3.0f),
                     autoHideToolbar = swAutoHideToolbar.isChecked,
                     muteHostOnStream = swMute.isChecked,
-                    privacyScreenOnStream = swPrivacy.isChecked,
-                    autoLockOnDisconnect = swAutoLock.isChecked,
                     autoConnectPeripherals = swPeripherals.isChecked,
                     autoShowIme = swIme.isChecked,
-                    clipboardSync = swClip.isChecked
+                    clipboardSync = swClip.isChecked,
+                    privacyScreenOnStream = swPrivacy.isChecked,
+                    autoLockOnDisconnect = swAutoLock.isChecked
                 )
             )
         }
 
-        swSuper.setOnCheckedChangeListener { _, _ -> persist() }
-        swVMouse.setOnCheckedChangeListener { _, _ -> persist() }
-        swPreserveCursor.setOnCheckedChangeListener { _, _ -> persist() }
-        swMigrateWindows.setOnCheckedChangeListener { _, _ -> persist() }
+        cgTouchMode.setOnCheckedStateChangeListener { _, _ -> persist() }
         swAutoHideToolbar.setOnCheckedChangeListener { _, _ -> persist() }
-        cgSecondaryScale.setOnCheckedStateChangeListener { _, _ -> persist() }
+        sliderMouseSens.addOnChangeListener { _, v, _ ->
+            tvMouseSens.text = String.format(java.util.Locale.US, "%.1fx", v)
+            persist()
+        }
+        cgResolution.setOnCheckedStateChangeListener { _, _ -> persist() }
         cgFps.setOnCheckedStateChangeListener { _, _ -> persist() }
         cgCodec.setOnCheckedStateChangeListener { _, _ -> persist() }
         sliderBitrate.addOnChangeListener { _, v, _ ->
@@ -120,10 +118,54 @@ class SettingsFragment : Fragment() {
             persist()
         }
         swMute.setOnCheckedChangeListener { _, _ -> persist() }
-        swPrivacy.setOnCheckedChangeListener { _, _ -> persist() }
-        swAutoLock.setOnCheckedChangeListener { _, _ -> persist() }
         swPeripherals.setOnCheckedChangeListener { _, _ -> persist() }
         swIme.setOnCheckedChangeListener { _, _ -> persist() }
         swClip.setOnCheckedChangeListener { _, _ -> persist() }
+        swPrivacy.setOnCheckedChangeListener { _, _ -> persist() }
+        swAutoLock.setOnCheckedChangeListener { _, _ -> persist() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::store.isInitialized && ::cgTouchMode.isInitialized) {
+            bindFromStore()
+        }
+    }
+
+    private fun bindFromStore() {
+        bindingUi = true
+        val s = store.load()
+        when (normalizeTouchMode(s.defaultTouchMode)) {
+            "native_touch" -> cgTouchMode.check(R.id.chipSetModeNativeTouch)
+            "trackpad" -> cgTouchMode.check(R.id.chipSetModeTrackpad)
+            else -> cgTouchMode.check(R.id.chipSetModeMouseMap)
+        }
+        swAutoHideToolbar.isChecked = s.autoHideToolbar
+        val snappedSens = ((s.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).toInt() / 10f)
+        sliderMouseSens.value = snappedSens
+        tvMouseSens.text = String.format(java.util.Locale.US, "%.1fx", snappedSens)
+        when (normalizeResolutionTier(s.defaultResolution)) {
+            "480p" -> cgResolution.check(R.id.chipSetRes480p)
+            "720p" -> cgResolution.check(R.id.chipSetRes720p)
+            "2k" -> cgResolution.check(R.id.chipSetRes2k)
+            else -> cgResolution.check(R.id.chipSetRes1080p)
+        }
+        when {
+            s.defaultFps <= 30 -> cgFps.check(R.id.chipSetFps30)
+            s.defaultFps <= 60 -> cgFps.check(R.id.chipSetFps60)
+            s.defaultFps <= 90 -> cgFps.check(R.id.chipSetFps90)
+            s.defaultFps <= 144 -> cgFps.check(R.id.chipSetFps144)
+            else -> cgFps.check(R.id.chipSetFps200)
+        }
+        cgCodec.check(if (s.defaultCodec == "hevc") R.id.chipSetHevc else R.id.chipSetH264)
+        sliderBitrate.value = s.defaultBitrateMbps.toFloat().coerceIn(2f, 32f)
+        tvBitrate.text = "${sliderBitrate.value.toInt()} Mbps"
+        swMute.isChecked = s.muteHostOnStream
+        swPeripherals.isChecked = s.autoConnectPeripherals
+        swIme.isChecked = s.autoShowIme
+        swClip.isChecked = s.clipboardSync
+        swPrivacy.isChecked = s.privacyScreenOnStream
+        swAutoLock.isChecked = s.autoLockOnDisconnect
+        bindingUi = false
     }
 }

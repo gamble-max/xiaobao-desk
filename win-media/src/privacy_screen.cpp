@@ -8,7 +8,6 @@ namespace xb {
 
 static LRESULT CALLBACK privacy_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_HOTKEY && wp == 99) {
-        ClipCursor(nullptr);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
         return 0;
     }
@@ -35,12 +34,8 @@ void PrivacyScreen::SetConfineRect(const RECT* rc) {
     if (rc && rc->right > rc->left && rc->bottom > rc->top) {
         confine_rect_ = *rc;
         has_confine_rect_ = true;
-        if (enabled_.load()) {
-            ClipCursor(&confine_rect_);
-        }
     } else {
         has_confine_rect_ = false;
-        ClipCursor(nullptr);
     }
 }
 
@@ -54,13 +49,9 @@ void PrivacyScreen::SetEnabled(bool enable) {
         if (ui_thread_.joinable()) {
             ui_thread_.join();
         }
-        if (has_confine_rect_) {
-            ClipCursor(&confine_rect_);
-        }
         ui_thread_ = std::thread(&PrivacyScreen::ui_thread_main, this);
     } else {
         enabled_.store(false);
-        ClipCursor(nullptr);
         if (hwnd_) {
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         }
@@ -83,11 +74,18 @@ void PrivacyScreen::ui_thread_main() {
     wc.lpszClassName = cls_name;
     RegisterClassExW(&wc);
 
-    HMONITOR hmon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{sizeof(mi)};
-    RECT rc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    if (GetMonitorInfoW(hmon, &mi)) {
-        rc = mi.rcMonitor;
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    RECT rc{vx, vy, vx + vw, vy + vh};
+    if (vw <= 0 || vh <= 0) {
+        HMONITOR hmon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{sizeof(mi)};
+        rc = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        if (GetMonitorInfoW(hmon, &mi)) {
+            rc = mi.rcMonitor;
+        }
     }
 
     HWND hwnd = CreateWindowExW(
@@ -126,17 +124,12 @@ void PrivacyScreen::ui_thread_main() {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_TIMER && msg.wParam == 1 && enabled_.load()) {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            std::lock_guard<std::mutex> lk(mu_);
-            if (has_confine_rect_) {
-                ClipCursor(&confine_rect_);
-            }
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     UnregisterHotKey(hwnd, 99);
     KillTimer(hwnd, 1);
-    ClipCursor(nullptr);
     enabled_.store(false);
     hwnd_ = nullptr;
 }
