@@ -159,13 +159,19 @@ class ConnectionProfileStore(context: Context) {
 
     fun upsert(profile: ConnectionProfile): List<ConnectionProfile> {
         val list = loadAll()
-        val idx = list.indexOfFirst {
-            it.id == profile.id ||
-                it.name == profile.name ||
-                (profile.hostId.isNotBlank() && it.hostId == profile.hostId)
+        val pHostFp = ConnectionProfile.normalizeFingerprint(profile.hostCertFingerprint)
+        val pHubFp = ConnectionProfile.normalizeFingerprint(profile.certFingerprint)
+        val idx = list.indexOfFirst { cur ->
+            val cHostFp = ConnectionProfile.normalizeFingerprint(cur.hostCertFingerprint)
+            val cHubFp = ConnectionProfile.normalizeFingerprint(cur.certFingerprint)
+            cur.id == profile.id ||
+                (pHostFp.isNotEmpty() && cHostFp.isNotEmpty() && pHostFp == cHostFp) ||
+                (pHubFp.isNotEmpty() && cHubFp.isNotEmpty() && pHubFp == cHubFp && cur.name == profile.name) ||
+                (profile.hostId.isNotBlank() && profile.hostId != "default-host" && cur.hostId == profile.hostId) ||
+                (cur.name == profile.name && cur.hubAddress == profile.hubAddress && cur.directAddress == profile.directAddress)
         }
         if (idx >= 0) {
-            list[idx] = profile
+            list[idx] = profile.copy(id = list[idx].id)
         } else {
             list.add(profile)
         }

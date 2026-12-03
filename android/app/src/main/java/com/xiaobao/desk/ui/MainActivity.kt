@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
         tvStatusBadge = findViewById(R.id.tvConnectionBadge)
         viewStatusDot = findViewById(R.id.viewStatusDot)
         topBar = tvStatusBadge.parent as LinearLayout
-        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "2.0.2"
+        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "2.0.5"
         findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v$appVer"
 
         if (savedInstanceState == null) {

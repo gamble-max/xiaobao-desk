@@ -65,6 +65,9 @@ func IsFakeOrUnusableEndpointIP(ip net.IP) bool {
 	if ip4 := ip.To4(); ip4 != nil {
 		return linkLocalV4.Contains(ip4) || fakeIPv4Net.Contains(ip4)
 	}
+	if ip16 := ip.To16(); ip16 != nil && (ip16[0]&0xFE) == 0xFC {
+		return true
+	}
 	return fakeIPv6Net.Contains(ip) || teredoV6Net.Contains(ip)
 }
 

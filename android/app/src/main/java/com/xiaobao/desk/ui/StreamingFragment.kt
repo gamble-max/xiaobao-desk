@@ -55,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.InputDeviceListener {
 
@@ -142,9 +143,10 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private var lastTapUpTimeMs = 0L
     private var lastTapNormX = 0.5f
     private var lastTapNormY = 0.5f
+    private var lastTapScreenX = 0f
+    private var lastTapScreenY = 0f
     private var unifiedNativeTouchActive = false
-    private var unifiedMouseDragActive = false
-    private var doubleTapDragActive = false
+    private var longPressTextDragActive = false
     private var extMouseBtnMask = 0
 
     private val autoHidePillRunnable = Runnable {
@@ -197,8 +199,8 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private val longPressRunnable = Runnable {
         if (!multiTouchActive && !movedBeyondSlop) {
             longPressFired = true
+            longPressTextDragActive = false
             surfaceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            conn.sendMouseClick(downNormX, downNormY, "right")
         }
     }
 
@@ -1214,6 +1216,23 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
+    private fun emitSnappedLeftClick(screenX: Float, screenY: Float, nx: Float, ny: Float) {
+        val now = SystemClock.uptimeMillis()
+        val maxMultiTapDistPx = 32f * resources.displayMetrics.density.coerceAtLeast(1f)
+        val isChainTap = (now - lastTapUpTimeMs) in 1L..360L &&
+            hypot(screenX - lastTapScreenX, screenY - lastTapScreenY) <= maxMultiTapDistPx
+        val clickX = if (isChainTap) lastTapNormX else nx
+        val clickY = if (isChainTap) lastTapNormY else ny
+        conn.sendMouseClick(clickX, clickY, "left")
+        lastTapUpTimeMs = now
+        if (!isChainTap) {
+            lastTapNormX = nx
+            lastTapNormY = ny
+            lastTapScreenX = screenX
+            lastTapScreenY = screenY
+        }
+    }
+
     private fun handleUnifiedTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -1224,27 +1243,21 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 twoFingerMoved = false
                 movedBeyondSlop = false
                 longPressFired = false
+                longPressTextDragActive = false
                 unifiedNativeTouchActive = false
-                unifiedMouseDragActive = false
                 downTouchX = event.x
                 downTouchY = event.y
                 downNormX = nx
                 downNormY = ny
                 activeTouchPointerId = event.getPointerId(0)
-                val now = System.currentTimeMillis()
-                if (now - lastTapUpTimeMs < 280L && hypot(nx - lastTapNormX, ny - lastTapNormY) < 0.08f) {
-                    unifiedMouseDragActive = true
-                    conn.sendMouseButton("left", true, nx, ny)
-                } else {
-                    mainHandler.postDelayed(longPressRunnable, 420L)
-                }
+                mainHandler.postDelayed(longPressRunnable, 380L)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (unifiedMouseDragActive) {
+                if (longPressTextDragActive) {
                     conn.sendMouseButton("left", false, nx, ny)
-                    unifiedMouseDragActive = false
+                    longPressTextDragActive = false
                 }
                 if (unifiedNativeTouchActive) {
                     conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", nx, ny)))
@@ -1252,6 +1265,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 }
                 multiTouchActive = true
                 twoFingerMoved = false
+                lastTapUpTimeMs = 0L
                 if (event.pointerCount >= 2) {
                     val avgX = (event.getX(0) + event.getX(1)) / 2f
                     val avgY = (event.getY(0) + event.getY(1)) / 2f
@@ -1266,17 +1280,24 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                         twoFingerMoved = true
                     }
                     handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = true)
-                } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
-                    if (unifiedMouseDragActive) {
-                        if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
-                            movedBeyondSlop = true
+                } else if (event.pointerCount == 1 && !multiTouchActive) {
+                    if (longPressFired) {
+                        if (!longPressTextDragActive && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop * 0.5f) {
+                            longPressTextDragActive = true
+                            lastTapUpTimeMs = 0L
+                            conn.sendMouseButton("left", true, downNormX, downNormY)
+                            cursorX = nx
+                            cursorY = ny
+                            conn.sendMouseMove(nx, ny)
+                        } else if (longPressTextDragActive) {
+                            cursorX = nx
+                            cursorY = ny
+                            conn.sendMouseMove(nx, ny)
                         }
-                        cursorX = nx
-                        cursorY = ny
-                        conn.sendMouseMove(nx, ny)
                     } else {
                         if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
                             movedBeyondSlop = true
+                            lastTapUpTimeMs = 0L
                             mainHandler.removeCallbacks(longPressRunnable)
                             unifiedNativeTouchActive = true
                             conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "down", downNormX, downNormY)))
@@ -1298,32 +1319,46 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
             MotionEvent.ACTION_UP -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (unifiedMouseDragActive) {
+                if (longPressTextDragActive) {
                     conn.sendMouseButton("left", false, nx, ny)
-                    unifiedMouseDragActive = false
+                    longPressTextDragActive = false
+                    lastTapUpTimeMs = 0L
+                    val dxNorm = nx - downNormX
+                    val menuX = if (abs(dxNorm) > 0.004f) {
+                        (nx - sign(dxNorm) * 0.003f).coerceIn(0f, 1f)
+                    } else {
+                        nx
+                    }
+                    val menuY = ny
+                    mainHandler.postDelayed({
+                        if (isAdded && ::conn.isInitialized) {
+                            conn.sendMouseClick(menuX, menuY, "right")
+                        }
+                    }, 45L)
+                } else if (longPressFired && !multiTouchActive) {
+                    conn.sendMouseClick(downNormX, downNormY, "right")
                     lastTapUpTimeMs = 0L
                 } else if (unifiedNativeTouchActive) {
                     conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "up", nx, ny)))
                     unifiedNativeTouchActive = false
-                } else if (!multiTouchActive && !longPressFired && !movedBeyondSlop) {
-                    conn.sendMouseClick(nx, ny, "left")
-                    lastTapUpTimeMs = System.currentTimeMillis()
-                    lastTapNormX = nx
-                    lastTapNormY = ny
+                } else if (!multiTouchActive && !movedBeyondSlop) {
+                    emitSnappedLeftClick(event.x, event.y, nx, ny)
                 }
                 multiTouchActive = false
+                longPressFired = false
             }
             MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (unifiedMouseDragActive) {
+                if (longPressTextDragActive) {
                     conn.sendMouseButton("left", false, nx, ny)
-                    unifiedMouseDragActive = false
+                    longPressTextDragActive = false
                 }
                 if (unifiedNativeTouchActive) {
                     conn.sendTouch(listOf(TouchPointer(activeTouchPointerId, "cancel", nx, ny)))
                     unifiedNativeTouchActive = false
                 }
                 multiTouchActive = false
+                longPressFired = false
             }
         }
         return true
@@ -1342,27 +1377,33 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 downNormY = ny
                 movedBeyondSlop = false
                 longPressFired = false
+                longPressTextDragActive = false
                 multiTouchActive = false
                 twoFingerMoved = false
-                cursorX = nx
-                cursorY = ny
-                conn.sendMouseMove(nx, ny)
-                val now = System.currentTimeMillis()
-                if (!vMouseLeftHeld && now - lastTapUpTimeMs < 280L && hypot(nx - lastTapNormX, ny - lastTapNormY) < 0.08f) {
-                    doubleTapDragActive = true
-                    conn.sendMouseButton("left", true, nx, ny)
-                } else {
-                    doubleTapDragActive = false
-                    if (!vMouseLeftHeld) {
-                        mainHandler.postDelayed(longPressRunnable, 420L)
-                    }
+                val now = SystemClock.uptimeMillis()
+                val maxMultiTapDistPx = 32f * resources.displayMetrics.density.coerceAtLeast(1f)
+                val isChainDown = !vMouseLeftHeld &&
+                    (now - lastTapUpTimeMs) in 1L..360L &&
+                    hypot(event.x - lastTapScreenX, event.y - lastTapScreenY) <= maxMultiTapDistPx
+                val moveX = if (isChainDown) lastTapNormX else nx
+                val moveY = if (isChainDown) lastTapNormY else ny
+                cursorX = moveX
+                cursorY = moveY
+                conn.sendMouseMove(moveX, moveY)
+                if (!vMouseLeftHeld) {
+                    mainHandler.postDelayed(longPressRunnable, 380L)
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
+                if (longPressTextDragActive) {
+                    conn.sendMouseButton("left", false, nx, ny)
+                    longPressTextDragActive = false
+                }
                 multiTouchActive = true
                 twoFingerMoved = false
+                lastTapUpTimeMs = 0L
                 if (event.pointerCount >= 2) {
                     val avgX = (event.getX(0) + event.getX(1)) / 2f
                     val avgY = (event.getY(0) + event.getY(1)) / 2f
@@ -1377,14 +1418,32 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                         twoFingerMoved = true
                     }
                     handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = false)
-                } else if (event.pointerCount == 1 && !multiTouchActive && !longPressFired) {
-                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
-                        movedBeyondSlop = true
-                        mainHandler.removeCallbacks(longPressRunnable)
+                } else if (event.pointerCount == 1 && !multiTouchActive) {
+                    if (longPressFired) {
+                        if (!longPressTextDragActive && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop * 0.5f) {
+                            longPressTextDragActive = true
+                            lastTapUpTimeMs = 0L
+                            conn.sendMouseButton("left", true, downNormX, downNormY)
+                            cursorX = nx
+                            cursorY = ny
+                            conn.sendMouseMove(nx, ny)
+                        } else if (longPressTextDragActive) {
+                            cursorX = nx
+                            cursorY = ny
+                            conn.sendMouseMove(nx, ny)
+                        }
+                    } else {
+                        if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                            movedBeyondSlop = true
+                            lastTapUpTimeMs = 0L
+                            mainHandler.removeCallbacks(longPressRunnable)
+                        }
+                        if (movedBeyondSlop || vMouseLeftHeld) {
+                            cursorX = nx
+                            cursorY = ny
+                            conn.sendMouseMove(nx, ny)
+                        }
                     }
-                    cursorX = nx
-                    cursorY = ny
-                    conn.sendMouseMove(nx, ny)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
@@ -1400,19 +1459,20 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (doubleTapDragActive) {
+                if (longPressTextDragActive) {
                     conn.sendMouseButton("left", false, nx, ny)
-                    doubleTapDragActive = false
+                    longPressTextDragActive = false
+                    lastTapUpTimeMs = 0L
+                } else if (event.actionMasked == MotionEvent.ACTION_UP && longPressFired && !vMouseLeftHeld && !multiTouchActive) {
+                    conn.sendMouseClick(downNormX, downNormY, "right")
                     lastTapUpTimeMs = 0L
                 } else if (event.actionMasked == MotionEvent.ACTION_UP &&
-                    !vMouseLeftHeld && !multiTouchActive && !longPressFired && !movedBeyondSlop
+                    !vMouseLeftHeld && !multiTouchActive && !movedBeyondSlop
                 ) {
-                    conn.sendMouseClick(nx, ny, "left")
-                    lastTapUpTimeMs = System.currentTimeMillis()
-                    lastTapNormX = nx
-                    lastTapNormY = ny
+                    emitSnappedLeftClick(event.x, event.y, nx, ny)
                 }
                 multiTouchActive = false
+                longPressFired = false
             }
         }
         return true

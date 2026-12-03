@@ -227,6 +227,13 @@ func (h *Handler) handleDownload(fc *protocol.FrameConn, req protocol.FileDownlo
 		return
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		_ = fc.WriteSubcmdJSON(protocol.ChannelFILE, protocol.FileErr, protocol.FileErrMsg{ID: req.ID, Error: err.Error()})
+		return
+	} else if fi.IsDir() {
+		_ = fc.WriteSubcmdJSON(protocol.ChannelFILE, protocol.FileErr, protocol.FileErrMsg{ID: req.ID, Error: "cannot download a directory"})
+		return
+	}
 
 	hasher := sha256.New()
 	buf := make([]byte, ChunkSize)
@@ -263,8 +270,27 @@ func (h *Handler) handleDownload(fc *protocol.FrameConn, req protocol.FileDownlo
 	})
 }
 
+func isValidUploadUUID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) handleUploadStart(fc *protocol.FrameConn, req protocol.FileUploadStartMsg) {
-	if len(req.ID) != 36 {
+	if !isValidUploadUUID(req.ID) {
 		_ = fc.WriteSubcmdJSON(protocol.ChannelFILE, protocol.FileErr, protocol.FileErrMsg{ID: req.ID, Error: "id must be 36-char UUID"})
 		return
 	}

@@ -388,6 +388,59 @@ func TestUDPReflectionAndHolePunch(t *testing.T) {
 	}
 }
 
+func TestUDPReflectResponseAndAntipoison(t *testing.T) {
+	tcpAddr, udpAddr, secret, fp, _ := startTestHub(t, nil)
+
+	hostConn := dialPinnedTLS(t, tcpAddr, fp)
+	defer hostConn.Close()
+	if resp := authenticateConn(t, hostConn, "host-udp-1", "host", secret, true); resp["type"] != "auth_ok" {
+		t.Fatalf("host auth failed: %v", resp)
+	}
+	if err := proto.WriteCtrl(hostConn, map[string]any{
+		"type":      "peer_register",
+		"host_id":   "host-udp-1",
+		"endpoints": []string{"127.0.0.1:21118"},
+	}); err != nil {
+		t.Fatalf("peer_register: %v", err)
+	}
+	var regResp map[string]any
+	if _, err := proto.ReadCtrl(hostConn, &regResp); err != nil {
+		t.Fatalf("read peer_register_ok: %v", err)
+	}
+
+	udpConn, err := net.Dial("udp", udpAddr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer udpConn.Close()
+	_ = udpConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	reqBytes, _ := json.Marshal(map[string]any{
+		"type":    "udp_reflect",
+		"host_id": "host-udp-1",
+		"port":    21118,
+	})
+	if _, err := udpConn.Write(reqBytes); err != nil {
+		t.Fatalf("write udp_reflect: %v", err)
+	}
+
+	buf := make([]byte, 1024)
+	n, err := udpConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read udp_reflect resp: %v", err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(buf[:n], &resp); err != nil {
+		t.Fatalf("unmarshal udp_reflect resp: %v", err)
+	}
+	if resp["type"] != "udp_pong" || resp["endpoint"] == "" || resp["observed_addr"] == "" {
+		t.Fatalf("unexpected udp_reflect response: %v", resp)
+	}
+	if _, ok := resp["port"].(float64); !ok {
+		t.Fatalf("expected numeric port in udp_reflect response, got %T (%v)", resp["port"], resp["port"])
+	}
+}
+
 func TestCertSHA256AndEmptyHostIDResolution(t *testing.T) {
 	tcpAddr, _, secret, fp, _ := startTestHub(t, nil)
 

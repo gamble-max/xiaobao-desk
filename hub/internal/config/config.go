@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -43,6 +44,7 @@ func LoadOrInit(path string, dataDir string) (*Config, bool, error) {
 
 	data, err := os.ReadFile(path)
 	if err == nil {
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		if err := json.Unmarshal(data, cfg); err != nil {
 			return nil, false, fmt.Errorf("parse config %s: %w", path, err)
 		}

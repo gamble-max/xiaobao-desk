@@ -147,8 +147,8 @@ class ConnectionFragment : Fragment() {
         tvLanEmptyHint.visibility = View.VISIBLE
         tvLanEmptyHint.text = "正在扫描同一 Wi-Fi 下的 XiaobaoDesk 电脑..."
         viewLifecycleOwner.lifecycleScope.launch {
-            val physNet = main.connectionManager.findBestPhysicalNetwork()
-            val hosts = LanDiscoveryClient().discover(physNet, 750L)
+            val lanNet = main.connectionManager.findBestLanPhysicalNetwork()
+            val hosts = LanDiscoveryClient().discover(lanNet, 750L)
             if (!isAdded) return@launch
             btnRefreshLan.isEnabled = true
             renderDiscoveredHosts(hosts)
@@ -526,7 +526,9 @@ class ConnectionFragment : Fragment() {
         val hubHost = parsedHub?.first ?: ""
         val hubPort = parsedHub?.second ?: 21116
         val fp = p.certFingerprint.trim()
-        val hostFp = p.hostCertFingerprint.trim().ifEmpty { fp }
+        val hostFp = p.hostCertFingerprint.trim().let {
+            if (it.isNotEmpty() || hubHost.isNotEmpty()) it else fp
+        }
         val (encW, encH) = resolutionTierDimensions(selectedResolution())
         return ConnectionConfig(
             hubHost = hubHost,

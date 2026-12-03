@@ -89,7 +89,7 @@ object DiagnosticLog {
         init(ctx)
         val sb = StringBuilder(16 * 1024)
         val pkgInfo = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0) }.getOrNull()
-        val verName = pkgInfo?.versionName ?: "2.0.2"
+        val verName = pkgInfo?.versionName ?: "2.0.5"
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
 
         sb.appendLine("===== XiaobaoDesk Android Diagnostic Report =====")

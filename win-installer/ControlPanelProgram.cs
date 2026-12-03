@@ -201,6 +201,8 @@ namespace XiaobaoDeskApp
                 RunHidden("netsh", "advfirewall firewall delete rule name=\"XiaobaoDesk-Hub-UDP-21116\"");
                 RunHidden("netsh", "advfirewall firewall delete rule name=\"XiaobaoDesk-Host-TCP-21118\"");
                 RunHidden("netsh", "advfirewall firewall delete rule name=\"XiaobaoDesk-Host-UDP-21118\"");
+                RunHidden("netsh", "advfirewall firewall delete rule name=\"XiaobaoDesk-Host-TCP\"");
+                RunHidden("netsh", "advfirewall firewall delete rule name=\"XiaobaoDesk-Host-UDP\"");
 
                 if (File.Exists(hubExe))
                 {
@@ -209,8 +211,8 @@ namespace XiaobaoDeskApp
                 }
                 if (File.Exists(hostExe))
                 {
-                    RunHidden("netsh", string.Format("advfirewall firewall add rule name=\"XiaobaoDesk-Host-TCP-21118\" dir=in action=allow protocol=TCP localport=21118 program=\"{0}\" profile=any", hostExe));
-                    RunHidden("netsh", string.Format("advfirewall firewall add rule name=\"XiaobaoDesk-Host-UDP-21118\" dir=in action=allow protocol=UDP localport=21118 program=\"{0}\" profile=any", hostExe));
+                    RunHidden("netsh", string.Format("advfirewall firewall add rule name=\"XiaobaoDesk-Host-TCP\" dir=in action=allow protocol=TCP program=\"{0}\" profile=any", hostExe));
+                    RunHidden("netsh", string.Format("advfirewall firewall add rule name=\"XiaobaoDesk-Host-UDP\" dir=in action=allow protocol=UDP program=\"{0}\" profile=any", hostExe));
                 }
 
                 if (File.Exists(appExe))
@@ -223,7 +225,7 @@ namespace XiaobaoDeskApp
             }
             catch (Exception ex)
             {
-                File.WriteAllText(Path.Combine(Path.GetTempPath(), "xiaobaodesk-repair-err.txt"), ex.ToString());
+                File.WriteAllText(Path.Combine(Path.GetTempPath(), "xiaobaodesk-repair-err.txt"), ex.ToString(), new UTF8Encoding(false));
                 return 1;
             }
         }
@@ -314,11 +316,14 @@ namespace XiaobaoDeskApp
 
     sealed class ControlPanelForm : Form
     {
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private readonly string _appDir;
         private readonly string _cfgDir;
         private readonly string _hostCfgPath;
         private readonly string _hubCfgPath;
         private readonly string _hubFpPath;
+        private readonly string _hostFpPath;
         private readonly string _uiCfgPath;
         private readonly string _hostLogPath;
         private readonly string _hubLogPath;
@@ -329,7 +334,12 @@ namespace XiaobaoDeskApp
         private readonly object _procLock = new object();
         private Process _hubProc;
         private Process _hostProc;
+        private DateTime _hubLastStartUtc = DateTime.MinValue;
+        private DateTime _hostLastStartUtc = DateTime.MinValue;
+        private int _hubRapidCrashCount;
+        private int _hostRapidCrashCount;
         private volatile bool _exiting;
+        private bool _userSelectedLocalAddr;
 
         private readonly NotifyIcon _trayIcon;
         private readonly System.Windows.Forms.Timer _watchdogTimer;
@@ -382,11 +392,12 @@ namespace XiaobaoDeskApp
             _hostCfgPath = Path.Combine(_cfgDir, "host.json");
             _hubCfgPath = Path.Combine(_cfgDir, "hub.json");
             _hubFpPath = Path.Combine(_cfgDir, "hub-fingerprint.txt");
+            _hostFpPath = Path.Combine(_cfgDir, "host-fingerprint.txt");
             _uiCfgPath = Path.Combine(_cfgDir, "ui-mode.json");
             _hostLogPath = Path.Combine(_cfgDir, "host.log");
             _hubLogPath = Path.Combine(_cfgDir, "hub.log");
 
-            Text = "XiaobaoDesk 电脑端控制台 v2.0.2";
+            Text = "XiaobaoDesk 电脑端控制台 v2.0.5";
             ClientSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -397,7 +408,7 @@ namespace XiaobaoDeskApp
             ForceSinglePrimaryScreenIfVirtual();
             BuildUi();
             EnsureConfigsInitialized();
-            PopulateLocalAddresses();
+            PopulateLocalAddresses(false, true);
             SyncUiFromState();
             RestartServices();
 
@@ -449,7 +460,7 @@ namespace XiaobaoDeskApp
 
             var lblHeader = new Label
             {
-                Text = "XiaobaoDesk v2.0.2 零配置远程桌面与无线副屏控制台",
+                Text = "XiaobaoDesk v2.0.5 零配置远程桌面与无线副屏控制台",
                 Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
                 Location = new Point(18, 12),
@@ -690,6 +701,7 @@ namespace XiaobaoDeskApp
                 Size = new Size(418, 26),
                 DropDownStyle = ComboBoxStyle.DropDown
             };
+            _cbLocalAddrs.SelectionChangeCommitted += (s, e) => { _userSelectedLocalAddr = true; };
             _cbLocalAddrs.TextChanged += (s, e) => { if (_rbLocalHub != null && _rbLocalHub.Checked) UpdateMobilePreview(); };
             _pnlAdvanced.Controls.Add(_cbLocalAddrs);
 
@@ -830,19 +842,27 @@ namespace XiaobaoDeskApp
         {
             if (!File.Exists(_hubCfgPath) && File.Exists(_hubExe))
             {
-                RunProcessWait(_hubExe, string.Format("--init-config --config \"{0}\"", _hubCfgPath));
+                RunProcessWait(_hubExe, string.Format("--init-config --config \"{0}\" --log \"{1}\"", _hubCfgPath, _hubLogPath));
             }
             if (!File.Exists(_hostCfgPath) && File.Exists(_hostExe))
             {
-                RunProcessWait(_hostExe, string.Format("--init-config --config \"{0}\"", _hostCfgPath));
+                RunProcessWait(_hostExe, string.Format("--init-config --config \"{0}\" --log \"{1}\"", _hostCfgPath, _hostLogPath));
             }
             if (File.Exists(_hubFpPath))
             {
                 _localHubFp = File.ReadAllText(_hubFpPath, Encoding.UTF8).Trim();
             }
+            if (string.IsNullOrEmpty(_localHubFp) && File.Exists(_hubExe) && File.Exists(_hubCfgPath))
+            {
+                _localHubFp = RunProcessCapture(_hubExe, string.Format("--config \"{0}\" --print-fingerprint --log \"{1}\"", _hubCfgPath, _hubLogPath)).Trim();
+            }
             if (File.Exists(_hostExe) && File.Exists(_hostCfgPath))
             {
                 _hostCertFp = RunProcessCapture(_hostExe, string.Format("--config \"{0}\" --print-fingerprint", _hostCfgPath)).Trim();
+            }
+            if (string.IsNullOrEmpty(_hostCertFp) && File.Exists(_hostFpPath))
+            {
+                _hostCertFp = File.ReadAllText(_hostFpPath, Encoding.UTF8).Trim();
             }
 
             if (File.Exists(_uiCfgPath))
@@ -884,6 +904,15 @@ namespace XiaobaoDeskApp
             }
 
             ApplyConfigFiles();
+
+            if (string.IsNullOrEmpty(_hostCertFp) && File.Exists(_hostExe) && File.Exists(_hostCfgPath))
+            {
+                _hostCertFp = RunProcessCapture(_hostExe, string.Format("--config \"{0}\" --print-fingerprint", _hostCfgPath)).Trim();
+            }
+            if (string.IsNullOrEmpty(_hostCertFp) && File.Exists(_hostFpPath))
+            {
+                _hostCertFp = File.ReadAllText(_hostFpPath, Encoding.UTF8).Trim();
+            }
         }
 
         private void ApplyConfigFiles()
@@ -899,6 +928,8 @@ namespace XiaobaoDeskApp
             if (!string.IsNullOrEmpty(_hostPassword))
             {
                 host["host_password"] = _hostPassword;
+                host["password_salt_hex"] = "";
+                host["password_pbkdf2_hex"] = "";
             }
 
             if (_mode == "remote_hub" && !string.IsNullOrEmpty(_remoteHubAddr))
@@ -919,11 +950,11 @@ namespace XiaobaoDeskApp
                     if (hub == null) hub = new Dictionary<string, object>();
                     hub["listen_addr"] = ":21116";
                     hub["auth_secret"] = _hostPassword;
-                    File.WriteAllText(_hubCfgPath, _json.Serialize(hub), Encoding.UTF8);
+                    File.WriteAllText(_hubCfgPath, _json.Serialize(hub), Utf8NoBom);
                 }
             }
 
-            File.WriteAllText(_hostCfgPath, _json.Serialize(host), Encoding.UTF8);
+            File.WriteAllText(_hostCfgPath, _json.Serialize(host), Utf8NoBom);
 
             var ui = new Dictionary<string, object>();
             ui["mode"] = _mode;
@@ -932,7 +963,7 @@ namespace XiaobaoDeskApp
             ui["remote_hub_fp"] = _remoteHubFp;
             ui["remote_hub_secret"] = _remoteHubSecret;
             ui["allow_remote_control"] = _allowRemoteControl;
-            File.WriteAllText(_uiCfgPath, _json.Serialize(ui), Encoding.UTF8);
+            File.WriteAllText(_uiCfgPath, _json.Serialize(ui), Utf8NoBom);
             LockConfigDirectoryAcl(_cfgDir);
         }
 
@@ -1012,13 +1043,19 @@ namespace XiaobaoDeskApp
 
         private void PopulateLocalAddresses()
         {
-            PopulateLocalAddresses(false);
+            PopulateLocalAddresses(false, false);
         }
 
         private void PopulateLocalAddresses(bool forcePickFresh)
         {
+            PopulateLocalAddresses(forcePickFresh, false);
+        }
+
+        private void PopulateLocalAddresses(bool forcePickFresh, bool allowAutoUpgradeLan)
+        {
             _cbLocalAddrs.Items.Clear();
-            var ipv6Public = new List<string>();
+            var ipv6Stable = new List<string>();
+            var ipv6Temp = new List<string>();
             var ipv4Public = new List<string>();
             var ipv4Lan = new List<string>();
 
@@ -1047,7 +1084,16 @@ namespace XiaobaoDeskApp
                                 || s.StartsWith("2001:0000:", StringComparison.OrdinalIgnoreCase))
                                 continue;
                             string ep6 = string.Format("[{0}]:21116", s);
-                            if (!ipv6Public.Contains(ep6)) ipv6Public.Add(ep6);
+                            bool isRand = false;
+                            try { isRand = (ua.SuffixOrigin == SuffixOrigin.Random); } catch { }
+                            if (isRand)
+                            {
+                                if (!ipv6Temp.Contains(ep6)) ipv6Temp.Add(ep6);
+                            }
+                            else
+                            {
+                                if (!ipv6Stable.Contains(ep6)) ipv6Stable.Add(ep6);
+                            }
                         }
                         else if (ip.AddressFamily == AddressFamily.InterNetwork)
                         {
@@ -1070,12 +1116,17 @@ namespace XiaobaoDeskApp
             }
             catch { }
 
-            foreach (var x in ipv6Public) _cbLocalAddrs.Items.Add(x);
+            foreach (var x in ipv6Stable) _cbLocalAddrs.Items.Add(x);
+            foreach (var x in ipv6Temp) _cbLocalAddrs.Items.Add(x);
             foreach (var x in ipv4Public) _cbLocalAddrs.Items.Add(x);
             foreach (var x in ipv4Lan) _cbLocalAddrs.Items.Add(x);
 
+            bool hasPublicCandidate = (ipv6Stable.Count + ipv6Temp.Count + ipv4Public.Count) > 0;
+            bool shouldAutoUpgradeLan = allowAutoUpgradeLan && !_userSelectedLocalAddr &&
+                hasPublicCandidate && IsPrivateLanIpv4String(ExtractHostPart(_selectedLocalAddr));
+
             int matchedIndex = -1;
-            if (!forcePickFresh && !string.IsNullOrEmpty(_selectedLocalAddr))
+            if (!forcePickFresh && !shouldAutoUpgradeLan && !string.IsNullOrEmpty(_selectedLocalAddr))
             {
                 for (int i = 0; i < _cbLocalAddrs.Items.Count; i++)
                 {
@@ -1105,7 +1156,7 @@ namespace XiaobaoDeskApp
 
         private void RefreshLocalAddresses(bool notify)
         {
-            PopulateLocalAddresses(false);
+            PopulateLocalAddresses(false, !_userSelectedLocalAddr);
             UpdateMobilePreview();
             if (notify)
             {
@@ -1113,7 +1164,7 @@ namespace XiaobaoDeskApp
                 string msg = string.IsNullOrEmpty(cur)
                     ? "未检测到可用本机网卡地址，请检查 Wi-Fi / 以太网连接。"
                     : string.Format("已刷新本机地址（共 {0} 个），当前选用：\n{1}", _cbLocalAddrs.Items.Count, cur);
-                MessageBox.Show(msg, "XiaobaoDesk v2.0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(msg, "XiaobaoDesk v2.0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -1342,12 +1393,28 @@ namespace XiaobaoDeskApp
             }
             if (_cbLocalAddrs != null)
             {
-                for (int i = 0; i < _cbLocalAddrs.Items.Count && directList.Count < 3; i++)
+                if (string.IsNullOrEmpty(primaryDirect) || !primaryDirect.StartsWith("["))
                 {
-                    string itemDirect = BuildDirectAddress(Convert.ToString(_cbLocalAddrs.Items[i]));
-                    if (!string.IsNullOrEmpty(itemDirect) && !directList.Contains(itemDirect))
+                    for (int i = 0; i < _cbLocalAddrs.Items.Count; i++)
                     {
-                        directList.Add(itemDirect);
+                        string itemDirect = BuildDirectAddress(Convert.ToString(_cbLocalAddrs.Items[i]));
+                        if (!string.IsNullOrEmpty(itemDirect) && itemDirect.StartsWith("[") && !directList.Contains(itemDirect))
+                        {
+                            directList.Add(itemDirect);
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(primaryDirect) || !IsPrivateLanIpv4String(ExtractHostPart(primaryDirect)))
+                {
+                    for (int i = 0; i < _cbLocalAddrs.Items.Count; i++)
+                    {
+                        string itemDirect = BuildDirectAddress(Convert.ToString(_cbLocalAddrs.Items[i]));
+                        if (!string.IsNullOrEmpty(itemDirect) && IsPrivateLanIpv4String(ExtractHostPart(itemDirect)) && !directList.Contains(itemDirect))
+                        {
+                            directList.Add(itemDirect);
+                            break;
+                        }
                     }
                 }
             }
@@ -1410,7 +1477,7 @@ namespace XiaobaoDeskApp
 
         private void CopyMobilePairingCode()
         {
-            PopulateLocalAddresses(false);
+            PopulateLocalAddresses(false, !_userSelectedLocalAddr);
             SaveAndApplyConfig();
             string errMsg;
             string code = BuildPairingCode(out errMsg);
@@ -1433,29 +1500,75 @@ namespace XiaobaoDeskApp
                     StopProcess(ref _hostProc);
                     StopProcess(ref _hubProc);
                     KillMediaCoreFromAppDir();
+                    _hubRapidCrashCount = 0;
+                    _hostRapidCrashCount = 0;
                     _lblStatus.ForeColor = Color.FromArgb(180, 83, 9);
                     _lblStatus.Text = "运行状态：已关闭「允许被远控」（远控服务已停止）";
                     return;
                 }
-                _lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+
+                DateTime now = DateTime.UtcNow;
 
                 if (_mode != "remote_hub")
                 {
+                    if (_hubProc != null && _hubProc.HasExited)
+                    {
+                        if (_hubLastStartUtc != DateTime.MinValue && (now - _hubLastStartUtc).TotalSeconds < 5.0)
+                        {
+                            _hubRapidCrashCount++;
+                        }
+                        else
+                        {
+                            _hubRapidCrashCount = 0;
+                        }
+                    }
+                    else if (_hubProc != null && _hubLastStartUtc != DateTime.MinValue && (now - _hubLastStartUtc).TotalSeconds >= 5.0)
+                    {
+                        _hubRapidCrashCount = 0;
+                    }
+
                     if ((_hubProc == null || _hubProc.HasExited) && File.Exists(_hubExe))
                     {
-                        _hubProc = StartHiddenProcess(_hubExe, string.Format("--config \"{0}\"", _hubCfgPath));
+                        _hubProc = StartHiddenProcess(_hubExe, string.Format("--config \"{0}\" --log \"{1}\"", _hubCfgPath, _hubLogPath));
+                        _hubLastStartUtc = now;
                     }
                 }
                 else
                 {
                     StopProcess(ref _hubProc);
+                    _hubRapidCrashCount = 0;
+                }
+
+                if (_hostProc != null && _hostProc.HasExited)
+                {
+                    if (_hostLastStartUtc != DateTime.MinValue && (now - _hostLastStartUtc).TotalSeconds < 5.0)
+                    {
+                        _hostRapidCrashCount++;
+                    }
+                    else
+                    {
+                        _hostRapidCrashCount = 0;
+                    }
+                }
+                else if (_hostProc != null && _hostLastStartUtc != DateTime.MinValue && (now - _hostLastStartUtc).TotalSeconds >= 5.0)
+                {
+                    _hostRapidCrashCount = 0;
                 }
 
                 if ((_hostProc == null || _hostProc.HasExited) && File.Exists(_hostExe))
                 {
                     _hostProc = StartHiddenProcess(_hostExe, string.Format("--config \"{0}\" --log \"{1}\"", _hostCfgPath, _hostLogPath));
+                    _hostLastStartUtc = now;
                 }
 
+                if (_hubRapidCrashCount >= 2 || _hostRapidCrashCount >= 2)
+                {
+                    _lblStatus.ForeColor = Color.FromArgb(220, 38, 38);
+                    _lblStatus.Text = "运行状态：后台服务连续异常退出，请点击「导出诊断日志」查看原因";
+                    return;
+                }
+
+                _lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
                 string hubState = (_mode == "remote_hub") ? "已切换至独立服务器" : ((_hubProc != null && !_hubProc.HasExited) ? "内置服务端: 运行中" : "内置服务端: 未运行");
                 string hostState = (_hostProc != null && !_hostProc.HasExited) ? string.Format("被控端: 运行中 (PID {0})", _hostProc.Id) : "被控端: 未运行";
                 _lblStatus.Text = string.Format("运行状态：{0}  |  {1}", hubState, hostState);
@@ -1599,7 +1712,7 @@ namespace XiaobaoDeskApp
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 string outFile = Path.Combine(desktop, string.Format("XiaobaoDesk-PC-log-{0}.txt", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
                 var sb = new StringBuilder();
-                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.2) =====");
+                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.5) =====");
                 sb.AppendLine("GeneratedAt: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("OSVersion: " + Environment.OSVersion.VersionString);
                 sb.AppendLine("AppDir: " + _appDir);
@@ -1649,7 +1762,7 @@ namespace XiaobaoDeskApp
                     Process.Start("explorer.exe", string.Format("/select,\"{0}\"", outFile));
                 }
                 catch { }
-                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

@@ -71,7 +71,7 @@ class SettingsFragment : Fragment() {
 
         val verName = runCatching {
             requireContext().packageManager.getPackageInfo(requireContext().packageName, 0).versionName
-        }.getOrNull() ?: "2.0.2"
+        }.getOrNull() ?: "2.0.5"
         view.findViewById<TextView>(R.id.tvAppVersionInfo).text = "当前版本: XiaobaoDesk v$verName"
 
         fun persist() {

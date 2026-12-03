@@ -91,7 +91,7 @@ namespace XiaobaoDeskSetup
 
         public SetupForm()
         {
-            Text = "XiaobaoDesk v2.0.2 一键安装程序";
+            Text = "XiaobaoDesk v2.0.5 一键安装程序";
             Size = new Size(520, 320);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -117,7 +117,7 @@ namespace XiaobaoDeskSetup
 
             _cbVdd = new CheckBox
             {
-                Text = "自动配置防火墙 (21116/21118)、开机自启并安装无线副屏虚拟显示器驱动",
+                Text = "自动配置防火墙 (21116/21118)、开机自启并修复物理网卡 IPv6 绑定",
                 Location = new Point(20, 100),
                 Size = new Size(465, 24),
                 Checked = true

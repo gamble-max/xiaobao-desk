@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -31,8 +32,20 @@ func main() {
 		keyPath          = flag.String("key", "", "Override TLS private key PEM path")
 		initConfig       = flag.Bool("init-config", false, "Initialize config and TLS cert/fingerprint, then exit")
 		printFingerprint = flag.Bool("print-fingerprint", false, "Ensure TLS cert exists, write hub-fingerprint.txt, print SHA-256 fingerprint, and exit")
+		logPath          = flag.String("log", "", "Optional path to append log output")
 	)
 	flag.Parse()
+
+	var logOut io.Writer = os.Stdout
+	if *logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err == nil {
+			if lf, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				defer lf.Close()
+				logOut = lf
+				log.SetOutput(lf)
+			}
+		}
+	}
 
 	dir := *dataDir
 	if dir == "" {
@@ -71,7 +84,7 @@ func main() {
 		return
 	}
 
-	logger := log.New(os.Stdout, "[xb-hub] ", log.LstdFlags)
+	logger := log.New(logOut, "[xb-hub] ", log.LstdFlags)
 	logger.Printf("starting xb-hub on %s (cert_sha256=%s)", cfg.ListenAddr, fp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

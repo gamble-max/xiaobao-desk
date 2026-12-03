@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strconv"
 )
 
 type udpPacket struct {
@@ -42,15 +43,24 @@ func (s *Server) ServeUDP(ctx context.Context, pc net.PacketConn) error {
 		ip, port, _ := net.SplitHostPort(remoteStr)
 
 		switch pkt.Type {
-		case "udp_ping", "ping":
+		case "udp_ping", "ping", "udp_reflect":
 			if pkt.HostID != "" {
-				s.Registry.UpdateObservedUDP(pkt.HostID, remoteStr)
+				rec, found := s.Registry.QueryPeer(pkt.HostID)
+				tcpIP := ""
+				if found && rec.ObservedTCP != "" {
+					tcpIP, _, _ = net.SplitHostPort(rec.ObservedTCP)
+				}
+				if !found || rec.Control == nil || tcpIP == "" || tcpIP == ip {
+					s.Registry.UpdateObservedUDP(pkt.HostID, remoteStr)
+				}
 			}
+			portInt, _ := strconv.Atoi(port)
 			resp, _ := json.Marshal(map[string]any{
 				"type":          "udp_pong",
 				"observed_addr": remoteStr,
+				"endpoint":      remoteStr,
 				"ip":            ip,
-				"port":          port,
+				"port":          portInt,
 				"ts":            pkt.TS,
 			})
 			_, _ = pc.WriteTo(resp, addr)

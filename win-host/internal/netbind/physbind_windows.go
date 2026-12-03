@@ -92,25 +92,40 @@ func utf16PtrToString(p *uint16) string {
 	return syscall.UTF16ToString(unsafe.Slice(p, n))
 }
 
-func extractUnicastIPs(first *ipAdapterUnicastAddress) []net.IP {
-	var ips []net.IP
+type unicastAddrInfo struct {
+	ip       net.IP
+	isRandom bool
+}
+
+func extractUnicastInfos(first *ipAdapterUnicastAddress) []unicastAddrInfo {
+	var infos []unicastAddrInfo
 	for cur := first; cur != nil; cur = cur.Next {
 		sa := cur.Address.Sockaddr
 		if sa == nil {
 			continue
 		}
+		isRand := cur.SuffixOrigin == 5 // IpSuffixOriginRandom
 		switch sa.Addr.Family {
 		case syscall.AF_INET:
 			in4 := (*syscall.RawSockaddrInet4)(unsafe.Pointer(sa))
 			ip := make(net.IP, net.IPv4len)
 			copy(ip, in4.Addr[:])
-			ips = append(ips, ip)
+			infos = append(infos, unicastAddrInfo{ip: ip, isRandom: isRand})
 		case syscall.AF_INET6:
 			in6 := (*syscall.RawSockaddrInet6)(unsafe.Pointer(sa))
 			ip := make(net.IP, net.IPv6len)
 			copy(ip, in6.Addr[:])
-			ips = append(ips, ip)
+			infos = append(infos, unicastAddrInfo{ip: ip, isRandom: isRand})
 		}
+	}
+	return infos
+}
+
+func extractUnicastIPs(first *ipAdapterUnicastAddress) []net.IP {
+	infos := extractUnicastInfos(first)
+	ips := make([]net.IP, len(infos))
+	for i, info := range infos {
+		ips[i] = info.ip
 	}
 	return ips
 }
@@ -150,7 +165,11 @@ func findActivePhysicalAdapter() (uint32, uint32, net.IP, net.IP) {
 			}
 			friendly := utf16PtrToString(cur.FriendlyName)
 			desc := utf16PtrToString(cur.Description)
-			ips := extractUnicastIPs(cur.FirstUnicastAddress)
+			infos := extractUnicastInfos(cur.FirstUnicastAddress)
+			ips := make([]net.IP, len(infos))
+			for i, info := range infos {
+				ips[i] = info.ip
+			}
 			if IsProxyTunInterface(friendly, ips) || IsProxyTunInterface(desc, nil) {
 				continue
 			}
@@ -180,16 +199,25 @@ func findActivePhysicalAdapter() (uint32, uint32, net.IP, net.IP) {
 				}
 				bestIP4 = nil
 				bestIP6 = nil
-				for _, ip := range ips {
+				var fallbackRandomIP6 net.IP
+				for _, info := range infos {
+					ip := info.ip
 					if ip4 := ip.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsLinkLocalUnicast() {
 						if bestIP4 == nil {
 							bestIP4 = ip4
 						}
-					} else if ip.To16() != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
-						if bestIP6 == nil {
-							bestIP6 = ip
+					} else if IsGlobalUnicastPhysicalIPv6(ip) {
+						if !info.isRandom {
+							if bestIP6 == nil {
+								bestIP6 = ip
+							}
+						} else if fallbackRandomIP6 == nil {
+							fallbackRandomIP6 = ip
 						}
 					}
+				}
+				if bestIP6 == nil {
+					bestIP6 = fallbackRandomIP6
 				}
 			}
 		}

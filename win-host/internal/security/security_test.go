@@ -264,3 +264,45 @@ func TestGateIgnoresHelloBeforeAuth(t *testing.T) {
 		t.Fatalf("AuthenticateClient failed: dev=%q err=%v", res.dev, res.err)
 	}
 }
+
+func TestAuthRateLimiter(t *testing.T) {
+	lim := newAuthRateLimiter()
+	now := time.Unix(1700000000, 0)
+	const remoteIP = "203.0.113.55"
+
+	// Loopback IPs must never be blocked.
+	for _, lo := range []string{"127.0.0.1", "::1"} {
+		for i := 0; i < 10; i++ {
+			if lim.recordFailure(lo, now) {
+				t.Fatalf("loopback %s should not be rate limited", lo)
+			}
+			if lim.isBlocked(lo, now) {
+				t.Fatalf("loopback %s should not report blocked", lo)
+			}
+		}
+	}
+
+	for i := 0; i < hostMaxAuthFailures-1; i++ {
+		if lim.recordFailure(remoteIP, now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("did not expect block before %d failures (at %d)", hostMaxAuthFailures, i+1)
+		}
+	}
+	if !lim.recordFailure(remoteIP, now.Add(10*time.Second)) {
+		t.Fatalf("expected 5th failure to trigger block")
+	}
+	if !lim.isBlocked(remoteIP, now.Add(20*time.Second)) {
+		t.Fatalf("expected %s to be blocked within block window", remoteIP)
+	}
+	if lim.isBlocked(remoteIP, now.Add(10*time.Second+hostAuthBlockDuration+time.Second)) {
+		t.Fatalf("expected block to expire after %s", hostAuthBlockDuration)
+	}
+
+	// Reset clears failure counter
+	lim.recordFailure(remoteIP, now.Add(time.Minute))
+	lim.reset(remoteIP)
+	for i := 0; i < hostMaxAuthFailures-1; i++ {
+		if lim.recordFailure(remoteIP, now.Add(2*time.Minute)) {
+			t.Fatalf("expected counter reset to allow %d fresh attempts", hostMaxAuthFailures-1)
+		}
+	}
+}

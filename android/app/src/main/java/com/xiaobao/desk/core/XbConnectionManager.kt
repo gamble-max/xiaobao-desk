@@ -355,6 +355,39 @@ class XbConnectionManager(context: Context) {
     }
 
     @Suppress("DEPRECATION")
+    fun findBestLanPhysicalNetwork(): Network? {
+        val cm = connectivityManager ?: return null
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Exception) {
+            return null
+        }
+        var bestNet: Network? = null
+        var bestScore = -1
+        for (net in networks) {
+            val caps = try {
+                cm.getNetworkCapabilities(net)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            val transportScore = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 3
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
+                else -> continue
+            }
+            val validatedBonus = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 10 else 0
+            val score = validatedBonus + transportScore
+            if (score > bestScore) {
+                bestScore = score
+                bestNet = net
+            }
+        }
+        return bestNet
+    }
+
+    @Suppress("DEPRECATION")
     fun findBestPhysicalNetwork(): Network? {
         val cm = connectivityManager ?: return null
         val networks = try {
@@ -640,10 +673,10 @@ class XbConnectionManager(context: Context) {
         val directCandidates = expandDirectCandidates(config.directHostOverride, config.directPort)
         DiagnosticLog.i(tag, "establishSession directCandidates=${directCandidates.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }}")
 
-        // 1. Serverless Direct Mode (LAN / IPv6 / DDNS / Tailscale / ZeroTier) when Hub is blank
+        // 1. Serverless Direct Mode (LAN / IPv6 / DDNS) when Hub is blank
         if (config.hubHost.isBlank()) {
             if (directCandidates.isEmpty()) {
-                throw IllegalStateException("无服务端直连模式下请填写电脑 IP / IPv6 / DDNS / Tailscale 地址")
+                throw IllegalStateException("无服务端直连模式下请填写电脑局域网 IP / 公网 IPv6 / 域名地址")
             }
             _connectionState.value = ConnectionState.AUTHENTICATING
             val directResult = raceDirectEndpoints(directCandidates, config, config.hostCertSha256)
@@ -812,7 +845,7 @@ class XbConnectionManager(context: Context) {
                 hubSocket.close()
             } catch (_: Exception) {
             }
-            throw IllegalStateException("直连 / IPv6 打洞未连通（已禁用香港中继，不耗香港流量）。同一校园网 Wi-Fi 存在 AP 隔离时，可开电脑「移动热点」直连(1-2ms)或平板用手机热点走 IPv6 直连")
+            throw IllegalStateException("直连与跨网打洞未连通（当前未启用中继）。同 Wi-Fi 下若路由器开启了 AP 隔离，可开热点直连；跨网直连请确保两端开启公网 IPv6 或配置自建服务端")
         }
 
         DiagnosticLog.i(tag, "P2P failed, attempting relay_bind hostId=$resolvedHostId")
@@ -958,7 +991,12 @@ class XbConnectionManager(context: Context) {
             var stunSock: DatagramSocket? = null
             runCatching {
                 val hubAddr = resolveHostAddresses(hubHost, physNet).firstOrNull()
-                if (hubAddr != null) {
+                val physCaps = physNet?.let { runCatching { connectivityManager?.getNetworkCapabilities(it) }.getOrNull() }
+                val isCellOnly = physCaps != null &&
+                    physCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                if (hubAddr != null && !(isCellOnly && isPrivateLanIpv4(hubAddr))) {
                     val ds = DatagramSocket()
                     stunSock = ds
                     physNet?.bindSocket(ds)
@@ -1221,7 +1259,7 @@ class XbConnectionManager(context: Context) {
                 var sock: SSLSocket? = null
                 var claimed = false
                 try {
-                    sock = openPinnedTlsSocket(host, port, hostCertSha256, 1500)
+                    sock = openPinnedTlsSocket(host, port, hostCertSha256, 2400)
                     if (!authClaimed.compareAndSet(false, true)) {
                         sock.close()
                         return@Thread
@@ -1255,7 +1293,7 @@ class XbConnectionManager(context: Context) {
             }.start()
         }
 
-        doneLatch.await(1600L, TimeUnit.MILLISECONDS)
+        doneLatch.await(2600L, TimeUnit.MILLISECONDS)
         return winner.get()
     }
 
@@ -1840,10 +1878,21 @@ class XbConnectionManager(context: Context) {
             val sid = hexToBytes(sidHex)
             val key = hexToBytes(keyHex)
             if (sid.size != 8 || key.size != 32) return
-            val ds = DatagramSocket()
-            val physNet = findBestPhysicalNetwork()
-            if (physNet != null) {
-                runCatching { physNet.bindSocket(ds) }
+            val localMatch = findLocalSubnetInterfaceAddress(addr)
+            val ds = if (localMatch != null && isHotspotOrTetherInterface(localMatch.first)) {
+                DatagramSocket(InetSocketAddress(localMatch.second, 0))
+            } else {
+                val s = DatagramSocket()
+                val physNet = findBestPhysicalNetwork()
+                val physCaps = physNet?.let { runCatching { connectivityManager?.getNetworkCapabilities(it) }.getOrNull() }
+                val isCellOnly = physCaps != null &&
+                    physCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                if (physNet != null && !(isCellOnly && isPrivateLanIpv4(addr))) {
+                    runCatching { physNet.bindSocket(s) }
+                }
+                s
             }
             val keySpec = SecretKeySpec(key, "AES")
             udpSocket = ds
