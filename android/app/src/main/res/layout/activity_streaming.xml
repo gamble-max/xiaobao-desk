@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.drawerlayout.widget.DrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.xiaobao.desk.ui.NoSwipeCloseDrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/drawerLayout"
     android:layout_width="match_parent"
@@ -180,6 +180,57 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- Bottom-center Stream Rescue Banner (shown on weak/stalled network) -->
+        <LinearLayout
+            android:id="@+id/llStreamRescueBanner"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="86dp"
+            android:background="@drawable/bg_floating_pill"
+            android:elevation="7dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="6dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvStreamRescueMsg"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="10dp"
+                android:text="网络较差，画面串流受阻"
+                android:textColor="@color/xb_warning"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnStreamRescueShell"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
+                android:text="保底全屏 Shell"
+                android:textSize="11sp"
+                app:cornerRadius="8dp" />
+
+            <Button
+                android:id="@+id/btnStreamRescueDismiss"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="×"
+                android:textColor="@color/xb_text_muted"
+                android:textSize="14sp" />
+        </LinearLayout>
+
         <!-- Floating Unlock Hint Banner -->
         <TextView
             android:id="@+id/tvUnlockBanner"
@@ -230,8 +281,8 @@
     <include
         android:id="@+id/quickControlsDrawer"
         layout="@layout/drawer_quick_controls"
-        android:layout_width="300dp"
+        android:layout_width="480dp"
         android:layout_height="match_parent"
         android:layout_gravity="end" />
 
-</androidx.drawerlayout.widget.DrawerLayout>
+</com.xiaobao.desk.ui.NoSwipeCloseDrawerLayout>

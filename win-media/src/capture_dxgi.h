@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -44,6 +45,7 @@ public:
     int AcquireFrame(int timeout_ms, ID3D11Texture2D** out_bgra_tex, bool& out_access_lost);
     bool HasFrame() const { return use_wgc_ ? wgc_.HasFrame() : has_frame_; }
     ID3D11Texture2D* LastBgraTexture() const { return use_wgc_ ? wgc_.LastBgraTexture() : cached_bgra_.Get(); }
+    void SetHostCursorBurnIn(bool enabled);
     ID3D11Texture2D* CompositeCursorGpu(ID3D11Texture2D* src_bgra);
     bool ExtractCursorBgra64(HCURSOR hcur, std::vector<uint8_t>& out_bgra, int& out_hot_x, int& out_hot_y);
 
@@ -67,12 +69,16 @@ private:
     std::vector<OutputEntry> enumerate_outputs() const;
     bool create_high_perf_device(std::string& err, const LUID* preferred_luid = nullptr);
     bool ensure_video_processor(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h);
+    bool ensure_scale_pipeline();
+    ID3D11Texture2D* scale_bgra_sharp(ID3D11Texture2D* src_bgra, uint32_t src_w, uint32_t src_h,
+                                      uint32_t dst_w, uint32_t dst_h, const RECT& dest_rect);
     bool ensure_cursor_pipeline();
     bool update_cursor_texture(HCURSOR hcur);
 
     LUID device_luid_{};
     bool adapter_changed_ = false;
     bool use_wgc_ = false;
+    bool burn_in_cursor_ = true;
     CaptureWgc wgc_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -93,6 +99,17 @@ private:
     int cursor_hot_x_ = 0;
     int cursor_hot_y_ = 0;
     bool cursor_tex_valid_ = false;
+
+    // GPU Anti-ringing Lanczos-2 downscaler
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> scale_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> scale_ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> scale_cb_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> scale_rast_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> scaled_bgra_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> scaled_rtv_;
+    ID3D11Texture2D* scale_src_tex_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> scale_src_srv_;
+    uint32_t scaled_w_ = 0, scaled_h_ = 0;
 
     // Video processor for GPU BGRA -> NV12 + scaling
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_dev_;

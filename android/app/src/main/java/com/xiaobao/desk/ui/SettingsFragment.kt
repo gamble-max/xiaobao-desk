@@ -25,6 +25,7 @@ class SettingsFragment : Fragment() {
 
     private lateinit var store: AppSettingsStore
     private lateinit var cgTouchMode: ChipGroup
+    private lateinit var swLocalCursor: MaterialSwitch
     private lateinit var swAutoHideToolbar: MaterialSwitch
     private lateinit var sliderMouseSens: Slider
     private lateinit var tvMouseSens: TextView
@@ -52,6 +53,7 @@ class SettingsFragment : Fragment() {
         store = AppSettingsStore(requireContext())
 
         cgTouchMode = view.findViewById(R.id.cgSettingsTouchMode)
+        swLocalCursor = view.findViewById(R.id.swSettingsLocalCursor)
         swAutoHideToolbar = view.findViewById(R.id.swAutoHideToolbar)
         sliderMouseSens = view.findViewById(R.id.sliderSettingsMouseSensitivity)
         tvMouseSens = view.findViewById(R.id.tvSettingsMouseSensitivity)
@@ -71,7 +73,7 @@ class SettingsFragment : Fragment() {
 
         val verName = runCatching {
             requireContext().packageManager.getPackageInfo(requireContext().packageName, 0).versionName
-        }.getOrNull() ?: "2.0.5"
+        }.getOrNull() ?: "2.0.10"
         view.findViewById<TextView>(R.id.tvAppVersionInfo).text = "当前版本: XiaobaoDesk v$verName"
 
         fun persist() {
@@ -82,6 +84,7 @@ class SettingsFragment : Fragment() {
                 "native_touch"
             }
             val resolution = when (cgResolution.checkedChipId) {
+                R.id.chipSetResNative -> "native"
                 R.id.chipSetRes480p -> "480p"
                 R.id.chipSetRes720p -> "720p"
                 R.id.chipSetRes2k -> "2k"
@@ -95,16 +98,17 @@ class SettingsFragment : Fragment() {
                 else -> 60
             }
             val codec = if (cgCodec.checkedChipId == R.id.chipSetHevc) "hevc" else "h264"
+            val bitrateMbps = sliderBitrate.value.toInt().coerceIn(2, 32)
             val prev = store.load()
             store.save(
                 prev.copy(
-                    defaultVirtualMouse = touchMode == "trackpad",
+                    defaultVirtualMouse = touchMode != "native_touch",
                     defaultTouchMode = touchMode,
                     defaultResolution = resolution,
-                    localDynamicCursor = false,
+                    localDynamicCursor = swLocalCursor.isChecked,
                     defaultFps = fps,
                     defaultCodec = codec,
-                    defaultBitrateMbps = sliderBitrate.value.toInt(),
+                    defaultBitrateMbps = bitrateMbps,
                     mouseSensitivity = sliderMouseSens.value.coerceIn(0.5f, 3.0f),
                     autoHideToolbar = swAutoHideToolbar.isChecked,
                     muteHostOnStream = swMute.isChecked,
@@ -115,9 +119,16 @@ class SettingsFragment : Fragment() {
                     autoLockOnDisconnect = swAutoLock.isChecked
                 )
             )
+            ConnectionProfileStore(requireContext()).syncStreamDefaultsToAll(
+                resolution = resolution,
+                fps = fps,
+                codec = codec,
+                bitrateMbps = bitrateMbps
+            )
         }
 
         cgTouchMode.setOnCheckedStateChangeListener { _, _ -> persist() }
+        swLocalCursor.setOnCheckedChangeListener { _, _ -> persist() }
         swAutoHideToolbar.setOnCheckedChangeListener { _, _ -> persist() }
         sliderMouseSens.addOnChangeListener { _, v, _ ->
             tvMouseSens.text = String.format(java.util.Locale.US, "%.1fx", v)
@@ -185,15 +196,20 @@ class SettingsFragment : Fragment() {
     private fun bindFromStore() {
         bindingUi = true
         val s = store.load()
-        when (normalizeTouchMode(s.defaultTouchMode)) {
-            "trackpad" -> cgTouchMode.check(R.id.chipSetModeTrackpad)
-            else -> cgTouchMode.check(R.id.chipSetModeNativeTouch)
-        }
+        cgTouchMode.check(
+            if (normalizeTouchMode(s.defaultTouchMode) == "trackpad") {
+                R.id.chipSetModeTrackpad
+            } else {
+                R.id.chipSetModeNativeTouch
+            }
+        )
+        swLocalCursor.isChecked = s.localDynamicCursor
         swAutoHideToolbar.isChecked = s.autoHideToolbar
         val snappedSens = ((s.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).toInt() / 10f)
         sliderMouseSens.value = snappedSens
         tvMouseSens.text = String.format(java.util.Locale.US, "%.1fx", snappedSens)
         when (normalizeResolutionTier(s.defaultResolution)) {
+            "native" -> cgResolution.check(R.id.chipSetResNative)
             "480p" -> cgResolution.check(R.id.chipSetRes480p)
             "720p" -> cgResolution.check(R.id.chipSetRes720p)
             "2k" -> cgResolution.check(R.id.chipSetRes2k)

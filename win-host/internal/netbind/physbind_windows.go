@@ -24,10 +24,21 @@ const (
 )
 
 var (
-	modIphlpapi             = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetAdaptersAddrs    = modIphlpapi.NewProc("GetAdaptersAddresses")
-	directDNSServers        = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"}
+	modIphlpapi          = syscall.NewLazyDLL("iphlpapi.dll")
+	procGetAdaptersAddrs = modIphlpapi.NewProc("GetAdaptersAddresses")
+	directDNSServers     = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"}
+	_, cgnatV4Net, _     = net.ParseCIDR("100.64.0.0/10")
 )
+
+func isCGNATIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return cgnatV4Net.Contains(ip4)
+	}
+	return false
+}
 
 type socketAddress struct {
 	Sockaddr       *syscall.RawSockaddrAny
@@ -553,7 +564,17 @@ func DialSimultaneousTCP(ctx context.Context, localAddr *net.TCPAddr, remoteAddr
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
-	ifIndex4, ifIndex6, _, _ := findActivePhysicalAdapter()
+	var dstIP net.IP
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		dstIP = net.ParseIP(host)
+	}
+	skipUnicastIf := (localAddr == nil || localAddr.Port == 0) && dstIP != nil &&
+		(dstIP.IsPrivate() || dstIP.IsLinkLocalUnicast() || isCGNATIP(dstIP) || isLocalOrVirtualLANIP(dstIP))
+
+	var ifIndex4, ifIndex6 uint32
+	if !skipUnicastIf {
+		ifIndex4, ifIndex6, _, _ = findActivePhysicalAdapter()
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

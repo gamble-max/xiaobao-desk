@@ -49,6 +49,7 @@ import com.xiaobao.desk.core.TouchPointer
 import com.xiaobao.desk.core.XbConnectionManager
 import com.xiaobao.desk.core.normalizeResolutionTier
 import com.xiaobao.desk.core.normalizeTouchMode
+import com.xiaobao.desk.core.recommendedMinBitrateMbps
 import com.xiaobao.desk.core.resolutionTierDimensions
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -61,7 +62,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
     private lateinit var conn: XbConnectionManager
     private lateinit var settings: AppSettings
-    private lateinit var drawerLayout: DrawerLayout
+    private lateinit var drawerLayout: NoSwipeCloseDrawerLayout
     private lateinit var streamRoot: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var virtualCursorView: VirtualCursorView
@@ -80,25 +81,41 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private val isVirtualMouseMode: Boolean get() = touchMode == "trackpad"
     private var currentResolution: String = "720p"
     private var currentFps: Int = 30
+    private var currentCodec: String = "h264"
+    private var currentBitrateMbps: Int = 6
     private var suppressQuickChipCallbacks = false
     private var suppressDisplayChipCallbacks = false
     private lateinit var cgQuickTouchMode: ChipGroup
+    private lateinit var tvQuickNetworkCapHint: TextView
     private lateinit var cgQuickResolution: ChipGroup
     private lateinit var cgQuickFps: ChipGroup
+    private lateinit var cgQuickCodec: ChipGroup
+    private lateinit var chipQuickResNative: Chip
     private lateinit var chipQuickRes1080p: Chip
     private lateinit var chipQuickRes2k: Chip
+    private lateinit var chipQuickFps60: Chip
     private lateinit var chipQuickFps90: Chip
     private lateinit var chipQuickFps144: Chip
     private lateinit var chipQuickFps200: Chip
+    private lateinit var sliderQuickBitrate: Slider
+    private lateinit var tvQuickBitrate: TextView
+    private lateinit var switchLocalDynamicCursor: MaterialSwitch
     private lateinit var sliderQuickMouseSensitivity: Slider
     private lateinit var tvQuickMouseSensitivity: TextView
     private lateinit var tvHostDisplayCurrent: TextView
-    private lateinit var btnMatchTabletAspect: Button
+    private lateinit var tvClaritySyncHint: TextView
     private lateinit var btnRestoreHostDisplay: Button
-    private lateinit var cgHostResolutions: ChipGroup
+    private lateinit var cgHostAspectRatios: ChipGroup
     private lateinit var cgHostDpiScales: ChipGroup
+    private var selectedAspectKey: String = "orig"
+    private var selectedAspectValue: Double = 0.0
     private lateinit var btnOverlayUnlock: Button
     private lateinit var tvUnlockBanner: TextView
+    private lateinit var llStreamRescueBanner: LinearLayout
+    private lateinit var tvStreamRescueMsg: TextView
+    private var streamStallStartMs = 0L
+    private var poorStreamStartMs = 0L
+    private var rescueBannerDismissedUntilMs = 0L
     private var privacyScreenOn = false
     private var isHostLocked = false
     private var btnLockHostNow: Button? = null
@@ -147,6 +164,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     private var lastTapScreenY = 0f
     private var unifiedNativeTouchActive = false
     private var longPressTextDragActive = false
+    private var lastLocalAbsMoveMs = 0L
     private var extMouseBtnMask = 0
 
     private val autoHidePillRunnable = Runnable {
@@ -243,7 +261,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED)
         drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
             override fun onDrawerOpened(drawerView: View) {
-                drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
+                drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_OPEN)
                 updatePointerCaptureState()
             }
 
@@ -252,6 +270,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 updatePointerCaptureState()
             }
         })
+        configureResponsiveQuickDrawer(view)
         streamRoot = view.findViewById(R.id.streamRoot)
         surfaceView = view.findViewById(R.id.streamSurfaceView)
         virtualCursorView = view.findViewById(R.id.virtualCursorView)
@@ -265,6 +284,23 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         btnMiniExpandPill = view.findViewById(R.id.btnMiniExpandPill)
         btnOverlayUnlock = view.findViewById(R.id.btnOverlayUnlock)
         tvUnlockBanner = view.findViewById(R.id.tvUnlockBanner)
+        llStreamRescueBanner = view.findViewById(R.id.llStreamRescueBanner)
+        tvStreamRescueMsg = view.findViewById(R.id.tvStreamRescueMsg)
+        view.findViewById<Button>(R.id.btnStreamRescueShell).setOnClickListener {
+            userExiting = true
+            llStreamRescueBanner.visibility = View.GONE
+            if (privacyScreenOn) {
+                privacyScreenOn = false
+                conn.sendPrivacyScreen(false)
+            }
+            conn.setMuteHost(false)
+            val needRelayReconnect = conn.connectionState.value != ConnectionState.CONNECTED || conn.isConnectionStale()
+            main.switchStreamingToFallbackShell(forceRelay = needRelayReconnect)
+        }
+        view.findViewById<Button>(R.id.btnStreamRescueDismiss).setOnClickListener {
+            rescueBannerDismissedUntilMs = SystemClock.uptimeMillis() + 30_000L
+            llStreamRescueBanner.visibility = View.GONE
+        }
         btnOverlayUnlock.setOnClickListener {
             triggerUnlockFromUi(closeDrawer = false)
         }
@@ -276,6 +312,8 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         touchMode = normalizeTouchMode(settings.defaultTouchMode)
         currentResolution = resolutionTierFromDimensions(main.activeConfig.width, main.activeConfig.height, settings.defaultResolution)
         currentFps = main.activeConfig.fps.coerceIn(30, 200)
+        currentCodec = if (main.activeConfig.codec.lowercase() == "hevc") "hevc" else "h264"
+        currentBitrateMbps = (main.activeConfig.bitrateKbps / 1000).coerceIn(2, 32)
         applyTouchModeUi()
 
         streamRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -286,6 +324,10 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 if (vw > 0 && vh > 0) {
                     currentVideoW = vw
                     currentVideoH = vh
+                    if (::virtualCursorView.isInitialized && conn.hostDisplayState.value == null) {
+                        virtualCursorView.setHostDesktopSize(vw, vh)
+                    }
+                    updateClaritySyncHint(conn.hostDisplayState.value)
                     updateSurfaceAspectRatio()
                 }
             }
@@ -302,6 +344,8 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             ) {
                 if (!hasExternalMouse) {
                     hasExternalMouse = true
+                    applyTouchModeUi()
+                    syncClientCursorMode()
                 }
                 updatePointerCaptureState()
                 true
@@ -372,12 +416,46 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         schedulePillAutoHide()
     }
 
+    private fun configureResponsiveQuickDrawer(root: View) {
+        val drawer = root.findViewById<View>(R.id.quickControlsDrawer) ?: return
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val density = dm.density
+        val lp = drawer.layoutParams
+        lp.width = minOf((344f * density).roundToInt(), (screenW * 0.84f).roundToInt())
+        drawer.layoutParams = lp
+    }
+
+    fun handleBackPressed(): Boolean {
+        if (::drawerLayout.isInitialized && drawerLayout.isDrawerOpen(GravityCompat.END)) {
+            drawerLayout.closeEndDrawer()
+            return true
+        }
+        return false
+    }
+
     private fun resolutionTierFromDimensions(w: Int, h: Int, fallback: String): String = when {
-        w <= 0 || h <= 0 -> normalizeResolutionTier(fallback)
+        w == 0 && h == 0 -> "native"
+        w < 0 || h < 0 -> normalizeResolutionTier(fallback)
+        normalizeResolutionTier(fallback) == "native" -> "native"
         h <= 540 -> "480p"
         h <= 800 -> "720p"
         h <= 1200 -> "1080p"
         else -> "2k"
+    }
+
+    private fun isClientCursorActive(): Boolean =
+        ::settings.isInitialized && settings.localDynamicCursor && (touchMode != "native_touch" || hasExternalMouse)
+
+    private fun updateLocalCursorOverlay(nx: Float, ny: Float) {
+        lastLocalAbsMoveMs = SystemClock.uptimeMillis()
+        if (::virtualCursorView.isInitialized && isClientCursorActive()) {
+            if (virtualCursorView.visibility != View.VISIBLE) {
+                virtualCursorView.visibility = View.VISIBLE
+            }
+            virtualCursorView.setCursorVisible(true)
+            virtualCursorView.setCursorPosition(nx, ny)
+        }
     }
 
     private fun setTouchMode(mode: String) {
@@ -394,7 +472,11 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         if (::cgQuickTouchMode.isInitialized) {
             suppressQuickChipCallbacks = true
             cgQuickTouchMode.check(
-                if (normalized == "trackpad") R.id.chipQuickModeTrackpad else R.id.chipQuickModeNativeTouch
+                if (normalized == "trackpad") {
+                    R.id.chipQuickModeTrackpad
+                } else {
+                    R.id.chipQuickModeNativeTouch
+                }
             )
             suppressQuickChipCallbacks = false
         }
@@ -421,12 +503,21 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
     private fun syncClientCursorMode() {
         if (!::conn.isInitialized || !::settings.isInitialized) return
-        conn.sendClientCursorMode(false)
+        val active = isClientCursorActive()
+        conn.sendClientCursorMode(active)
+        if (::virtualCursorView.isInitialized) {
+            virtualCursorView.visibility = if (active) View.VISIBLE else View.GONE
+            if (active) {
+                virtualCursorView.setCursorPosition(cursorX, cursorY)
+            }
+        }
     }
 
     private fun applyTouchModeUi() {
         btnToggleInputMode.text = if (touchMode == "trackpad") "精准鼠标" else "触控模式"
-        virtualCursorView.visibility = View.GONE
+        if (::virtualCursorView.isInitialized) {
+            virtualCursorView.visibility = if (isClientCursorActive()) View.VISIBLE else View.GONE
+        }
         llVirtualMouseBar.visibility = if (isVirtualMouseMode) View.VISIBLE else View.GONE
     }
 
@@ -623,7 +714,20 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             MotionEvent.ACTION_HOVER_MOVE -> {
                 if (event.x != 0f || event.y != 0f) {
                     val sens = settings.mouseSensitivity.coerceIn(0.5f, 3.0f)
-                    sendRelativeMouseDelta(event.x * sens, event.y * sens)
+                    val dx = event.x * sens
+                    val dy = event.y * sens
+                    if (isClientCursorActive()) {
+                        val hostW = (conn.hostDisplayState.value?.width ?: 0)
+                            .takeIf { it > 0 }?.toFloat() ?: currentVideoW.coerceAtLeast(1280).toFloat()
+                        val hostH = (conn.hostDisplayState.value?.height ?: 0)
+                            .takeIf { it > 0 }?.toFloat() ?: currentVideoH.coerceAtLeast(720).toFloat()
+                        cursorX = (cursorX + dx / hostW).coerceIn(0f, 1f)
+                        cursorY = (cursorY + dy / hostH).coerceIn(0f, 1f)
+                        updateLocalCursorOverlay(cursorX, cursorY)
+                        conn.sendMouseMove(cursorX, cursorY)
+                    } else {
+                        sendRelativeMouseDelta(dx, dy)
+                    }
                 }
                 syncExternalMouseButtons(event.buttonState)
             }
@@ -661,49 +765,65 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         val switchViewOnly = root.findViewById<MaterialSwitch>(R.id.switchViewOnly)
         val switchStreamAudio = root.findViewById<MaterialSwitch>(R.id.switchStreamAudio)
         cgQuickTouchMode = root.findViewById(R.id.cgQuickTouchMode)
+        tvQuickNetworkCapHint = root.findViewById(R.id.tvQuickNetworkCapHint)
         cgQuickResolution = root.findViewById(R.id.cgQuickResolution)
         cgQuickFps = root.findViewById(R.id.cgQuickFps)
+        cgQuickCodec = root.findViewById(R.id.cgQuickCodec)
+        chipQuickResNative = root.findViewById(R.id.chipQuickResNative)
         chipQuickRes1080p = root.findViewById(R.id.chipQuickRes1080p)
         chipQuickRes2k = root.findViewById(R.id.chipQuickRes2k)
+        chipQuickFps60 = root.findViewById(R.id.chipQuickFps60)
         chipQuickFps90 = root.findViewById(R.id.chipQuickFps90)
         chipQuickFps144 = root.findViewById(R.id.chipQuickFps144)
         chipQuickFps200 = root.findViewById(R.id.chipQuickFps200)
+        sliderQuickBitrate = root.findViewById(R.id.sliderQuickBitrate)
+        tvQuickBitrate = root.findViewById(R.id.tvQuickBitrate)
+        switchLocalDynamicCursor = root.findViewById(R.id.switchLocalDynamicCursor)
         sliderQuickMouseSensitivity = root.findViewById(R.id.sliderQuickMouseSensitivity)
         tvQuickMouseSensitivity = root.findViewById(R.id.tvQuickMouseSensitivity)
         tvHostDisplayCurrent = root.findViewById(R.id.tvHostDisplayCurrent)
-        btnMatchTabletAspect = root.findViewById(R.id.btnMatchTabletAspect)
+        tvClaritySyncHint = root.findViewById(R.id.tvClaritySyncHint)
         btnRestoreHostDisplay = root.findViewById(R.id.btnRestoreHostDisplay)
-        cgHostResolutions = root.findViewById(R.id.cgHostResolutions)
+        cgHostAspectRatios = root.findViewById(R.id.cgHostAspectRatios)
         cgHostDpiScales = root.findViewById(R.id.cgHostDpiScales)
 
-        val snappedSens = ((settings.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).toInt() / 10f)
-        sliderQuickMouseSensitivity.value = snappedSens
+        val snappedSensInt = (settings.mouseSensitivity.coerceIn(0.5f, 3.0f) * 10f).roundToInt().coerceIn(5, 30)
+        val snappedSens = snappedSensInt / 10f
+        sliderQuickMouseSensitivity.value = snappedSensInt.toFloat()
+        sliderQuickMouseSensitivity.setLabelFormatter { v ->
+            String.format(java.util.Locale.US, "%.1fx", v.roundToInt() / 10f)
+        }
         tvQuickMouseSensitivity.text = String.format(java.util.Locale.US, "%.1fx", snappedSens)
         sliderQuickMouseSensitivity.addOnChangeListener { _, v, fromUser ->
             if (!fromUser) return@addOnChangeListener
-            val clean = v.coerceIn(0.5f, 3.0f)
+            val clean = (v.roundToInt().coerceIn(5, 30)) / 10f
             tvQuickMouseSensitivity.text = String.format(java.util.Locale.US, "%.1fx", clean)
             settings = settings.copy(mouseSensitivity = clean)
             AppSettingsStore(requireContext()).save(settings)
         }
 
-        btnMatchTabletAspect.setOnClickListener {
-            val (tw, th) = getNativeDisplayMode()
-            val aspect = tw.toDouble() / th.coerceAtLeast(1).toDouble()
-            conn.setHostDisplay(matchAspect = true, aspect = aspect)
-            Toast.makeText(requireContext(), "正在匹配平板屏幕比例...", Toast.LENGTH_SHORT).show()
-        }
         btnRestoreHostDisplay.setOnClickListener {
+            selectedAspectKey = "orig"
+            selectedAspectValue = 0.0
             conn.restoreHostDisplay()
+            autoSwitchToNativeClarityIfAllowed()
             Toast.makeText(requireContext(), "正在还原电脑原始分辨率与缩放...", Toast.LENGTH_SHORT).show()
         }
 
         suppressQuickChipCallbacks = true
         cgQuickTouchMode.check(
-            if (touchMode == "trackpad") R.id.chipQuickModeTrackpad else R.id.chipQuickModeNativeTouch
+            if (touchMode == "trackpad") {
+                R.id.chipQuickModeTrackpad
+            } else {
+                R.id.chipQuickModeNativeTouch
+            }
         )
         checkQuickResolutionChip(currentResolution)
         checkQuickFpsChip(currentFps)
+        cgQuickCodec.check(if (currentCodec == "hevc") R.id.chipQuickCodecHevc else R.id.chipQuickCodecH264)
+        sliderQuickBitrate.value = currentBitrateMbps.toFloat().coerceIn(2f, 32f)
+        tvQuickBitrate.text = "$currentBitrateMbps Mbps"
+        switchLocalDynamicCursor.isChecked = settings.localDynamicCursor
         suppressQuickChipCallbacks = false
 
         cgQuickTouchMode.setOnCheckedStateChangeListener { _, _ ->
@@ -719,12 +839,13 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         cgQuickResolution.setOnCheckedStateChangeListener { _, _ ->
             if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
             val res = when (cgQuickResolution.checkedChipId) {
+                R.id.chipQuickResNative -> "native"
                 R.id.chipQuickRes480p -> "480p"
                 R.id.chipQuickRes720p -> "720p"
                 R.id.chipQuickRes2k -> "2k"
                 else -> "1080p"
             }
-            applyResolutionAndFps(res, currentFps, sendToHost = true)
+            applyResolutionAndFps(res, currentFps, sendToHost = true, clarityChanged = true)
         }
 
         cgQuickFps.setOnCheckedStateChangeListener { _, _ ->
@@ -736,7 +857,28 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 R.id.chipQuickFps200 -> 200
                 else -> 60
             }
-            applyResolutionAndFps(currentResolution, fps, sendToHost = true)
+            applyResolutionAndFps(currentResolution, fps, sendToHost = true, clarityChanged = false)
+        }
+
+        cgQuickCodec.setOnCheckedStateChangeListener { _, _ ->
+            if (suppressQuickChipCallbacks) return@setOnCheckedStateChangeListener
+            currentCodec = if (cgQuickCodec.checkedChipId == R.id.chipQuickCodecHevc) "hevc" else "h264"
+            applyEncoderOnlyAndPersist(sendToHost = true, persistDefaults = true)
+        }
+
+        sliderQuickBitrate.addOnChangeListener { _, v, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            currentBitrateMbps = v.toInt().coerceIn(2, 32)
+            tvQuickBitrate.text = "$currentBitrateMbps Mbps"
+            applyEncoderOnlyAndPersist(sendToHost = true, persistDefaults = true)
+        }
+
+        switchLocalDynamicCursor.setOnCheckedChangeListener { _, checked ->
+            if (suppressQuickChipCallbacks) return@setOnCheckedChangeListener
+            settings = settings.copy(localDynamicCursor = checked)
+            AppSettingsStore(requireContext()).save(settings)
+            applyTouchModeUi()
+            syncClientCursorMode()
         }
 
         switchStreamAudio.isChecked = settings.playStreamAudio
@@ -754,11 +896,11 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
         root.findViewById<Button>(R.id.btnShowDesktop).setOnClickListener {
             conn.sendHostAction("show_desktop")
-            drawerLayout.closeDrawer(GravityCompat.END)
+            drawerLayout.closeEndDrawer()
         }
         root.findViewById<Button>(R.id.btnSwitchMonitor).setOnClickListener {
             conn.sendHostAction("switch_monitor")
-            drawerLayout.closeDrawer(GravityCompat.END)
+            drawerLayout.closeEndDrawer()
         }
         val lockBtn = root.findViewById<Button>(R.id.btnLockHostNow)
         btnLockHostNow = lockBtn
@@ -785,18 +927,18 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
         root.findViewById<Button>(R.id.btnSwitchToTerminal).setOnClickListener {
             userExiting = true
-            drawerLayout.closeDrawer(GravityCompat.END)
+            drawerLayout.closeEndDrawer()
             if (privacyScreenOn) {
                 privacyScreenOn = false
                 conn.sendPrivacyScreen(false)
             }
             conn.setMuteHost(false)
             conn.sendStreamEnable(false)
-            main.openTerminalTab()
+            main.openTerminalTab(autoFullscreen = true)
         }
         root.findViewById<Button>(R.id.btnExitStream).setOnClickListener {
             userExiting = true
-            drawerLayout.closeDrawer(GravityCompat.END)
+            drawerLayout.closeEndDrawer()
             if (privacyScreenOn) {
                 privacyScreenOn = false
                 conn.sendPrivacyScreen(false)
@@ -808,6 +950,8 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             conn.sendStreamEnable(false)
             main.exitStreaming()
         }
+
+        updateNetworkGating(conn.connectionPath.value, conn.stats.value?.rttMs ?: 0L)
     }
 
     private fun updateSurfaceAspectRatio() {
@@ -842,10 +986,39 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
     private fun checkQuickResolutionChip(res: String) {
         when (normalizeResolutionTier(res)) {
+            "native" -> cgQuickResolution.check(R.id.chipQuickResNative)
             "480p" -> cgQuickResolution.check(R.id.chipQuickRes480p)
             "720p" -> cgQuickResolution.check(R.id.chipQuickRes720p)
             "2k" -> cgQuickResolution.check(R.id.chipQuickRes2k)
             else -> cgQuickResolution.check(R.id.chipQuickRes1080p)
+        }
+    }
+
+    private fun autoSwitchToNativeClarityIfAllowed() {
+        if (!::conn.isInitialized || conn.connectionPath.value == ConnectionPath.RELAY_HUB) return
+        if (currentResolution != "native" && currentGatingTier <= 1) {
+            suppressQuickChipCallbacks = true
+            checkQuickResolutionChip("native")
+            suppressQuickChipCallbacks = false
+            applyResolutionAndFps("native", currentFps, sendToHost = true, persistDefaults = true)
+        }
+    }
+
+    private fun updateClaritySyncHint(st: HostDisplayState?) {
+        if (!::tvClaritySyncHint.isInitialized) return
+        val hostW = st?.width ?: 0
+        val hostH = st?.height ?: 0
+        if (hostW <= 0 || hostH <= 0 || currentVideoW <= 0 || currentVideoH <= 0) {
+            tvClaritySyncHint.text = "清晰度匹配中..."
+            tvClaritySyncHint.setTextColor(requireContext().getColor(R.color.xb_text_muted))
+            return
+        }
+        if (currentVideoW == hostW && currentVideoH == hostH) {
+            tvClaritySyncHint.text = "1:1 无损直出（${currentVideoW}×${currentVideoH}）"
+            tvClaritySyncHint.setTextColor(requireContext().getColor(R.color.xb_success))
+        } else {
+            tvClaritySyncHint.text = "等比锐化（${currentVideoW}×${currentVideoH} ← ${hostW}×${hostH}）"
+            tvClaritySyncHint.setTextColor(requireContext().getColor(R.color.xb_warning))
         }
     }
 
@@ -859,35 +1032,143 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         }
     }
 
-    private fun applyResolutionAndFps(res: String, fps: Int, sendToHost: Boolean, persistDefaults: Boolean = true) {
-        val normRes = normalizeResolutionTier(res)
-        val clampedFps = fps.coerceIn(30, 200)
-        currentResolution = normRes
-        currentFps = clampedFps
+    private fun clarityTargetHeight(tier: String): Int = when (normalizeResolutionTier(tier)) {
+        "native" -> 0
+        "480p" -> 480
+        "720p" -> 720
+        "2k" -> 1440
+        else -> 1080
+    }
 
-        val (w, h) = resolutionTierDimensions(normRes)
+    private fun canonicalAspectLabel(w: Int, h: Int): Pair<String, Double> {
+        if (w <= 0 || h <= 0) return "16:9" to (16.0 / 9.0)
+        val r = w.toDouble() / h.toDouble()
+        val known = listOf(
+            "4:3" to (4.0 / 3.0),
+            "5:4" to (5.0 / 4.0),
+            "3:2" to 1.5,
+            "16:10" to 1.6,
+            "5:3" to (5.0 / 3.0),
+            "16:9" to (16.0 / 9.0),
+            "21:9" to (21.0 / 9.0)
+        )
+        val best = known.minByOrNull { abs(it.second - r) }
+        if (best != null && abs(best.second - r) <= 0.035) {
+            return best
+        }
+        return String.format(java.util.Locale.US, "%.2f:1", r) to r
+    }
+
+    private fun persistStreamPrefsAndProfile(clampedFps: Int, clampedBitrate: Int, persistDefaults: Boolean) {
+        val (w, h) = resolutionTierDimensions(currentResolution)
         val main = activity as? MainActivity
         if (main != null) {
-            val updatedCfg = main.activeConfig.copy(width = w, height = h, fps = clampedFps)
+            val updatedCfg = main.activeConfig.copy(
+                width = w,
+                height = h,
+                fps = clampedFps,
+                bitrateKbps = clampedBitrate * 1000,
+                codec = currentCodec
+            )
             main.updateActiveConfig(updatedCfg)
-            if (sendToHost) {
-                conn.setEncoder(w, h, clampedFps, updatedCfg.bitrateKbps, updatedCfg.codec)
-                conn.requestKeyframe()
-            }
             if (persistDefaults) {
                 val pid = main.activeProfileId
                 if (!pid.isNullOrBlank()) {
                     val pStore = ConnectionProfileStore(requireContext())
                     val existing = pStore.loadAll().firstOrNull { it.id == pid }
                     if (existing != null) {
-                        pStore.upsert(existing.copy(resolution = normRes, fps = clampedFps))
+                        pStore.upsert(
+                            existing.copy(
+                                resolution = currentResolution,
+                                fps = clampedFps,
+                                codec = currentCodec,
+                                bitrateMbps = clampedBitrate
+                            )
+                        )
                     }
                 }
             }
         }
         if (persistDefaults) {
-            settings = settings.copy(defaultResolution = normRes, defaultFps = clampedFps)
+            settings = settings.copy(
+                defaultResolution = currentResolution,
+                defaultFps = clampedFps,
+                defaultCodec = currentCodec,
+                defaultBitrateMbps = clampedBitrate
+            )
             AppSettingsStore(requireContext()).save(settings)
+        }
+    }
+
+    private fun applyEncoderOnlyAndPersist(sendToHost: Boolean, persistDefaults: Boolean) {
+        val clampedFps = currentFps.coerceIn(30, 200)
+        val clampedBitrate = currentBitrateMbps.coerceIn(2, 32)
+        persistStreamPrefsAndProfile(clampedFps, clampedBitrate, persistDefaults)
+        if (sendToHost) {
+            conn.setEncoder(-1, -1, clampedFps, clampedBitrate * 1000, currentCodec)
+        }
+    }
+
+    private fun applyRatioAndClarityToHost(sendToHost: Boolean, persistDefaults: Boolean) {
+        val clampedFps = currentFps.coerceIn(30, 200)
+        val clampedBitrate = currentBitrateMbps.coerceIn(2, 32)
+        persistStreamPrefsAndProfile(clampedFps, clampedBitrate, persistDefaults)
+        if (!sendToHost) return
+
+        val st = conn.hostDisplayState.value
+        val targetH = clarityTargetHeight(currentResolution)
+        if (st != null && st.width > 0 && st.height > 0) {
+            val origAspect = if (st.origWidth > 0 && st.origHeight > 0) {
+                st.origWidth.toDouble() / st.origHeight.toDouble()
+            } else {
+                st.width.toDouble() / st.height.toDouble()
+            }
+            val restoreOrig = (selectedAspectKey == "orig")
+            val effAspect = if (restoreOrig || selectedAspectValue <= 0.5) origAspect else selectedAspectValue
+            conn.setHostRatioClarity(
+                aspect = effAspect,
+                targetHeight = targetH,
+                restoreOrigRatio = restoreOrig,
+                fps = clampedFps,
+                bitrateKbps = clampedBitrate * 1000,
+                codec = currentCodec
+            )
+        } else {
+            val (w, h) = resolutionTierDimensions(currentResolution)
+            conn.setEncoder(w, h, clampedFps, clampedBitrate * 1000, currentCodec)
+            conn.requestKeyframe()
+        }
+    }
+
+    private fun applyResolutionAndFps(
+        res: String,
+        fps: Int,
+        sendToHost: Boolean,
+        persistDefaults: Boolean = true,
+        clarityChanged: Boolean = true
+    ) {
+        val normRes = normalizeResolutionTier(res)
+        val clampedFps = fps.coerceIn(30, 200)
+        currentResolution = normRes
+        currentFps = clampedFps
+
+        if (persistDefaults && conn.connectionPath.value != ConnectionPath.RELAY_HUB) {
+            val minBitrate = recommendedMinBitrateMbps(normRes, clampedFps)
+            if (currentBitrateMbps < minBitrate) {
+                currentBitrateMbps = minBitrate.coerceIn(2, 32)
+                if (::sliderQuickBitrate.isInitialized && ::tvQuickBitrate.isInitialized) {
+                    suppressQuickChipCallbacks = true
+                    sliderQuickBitrate.value = currentBitrateMbps.toFloat()
+                    tvQuickBitrate.text = "$currentBitrateMbps Mbps"
+                    suppressQuickChipCallbacks = false
+                }
+            }
+        }
+
+        if (clarityChanged) {
+            applyRatioAndClarityToHost(sendToHost = sendToHost, persistDefaults = persistDefaults)
+        } else {
+            applyEncoderOnlyAndPersist(sendToHost = sendToHost, persistDefaults = persistDefaults)
         }
     }
 
@@ -914,7 +1195,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         if (settings.unlockConfigured || settings.unlockPassword.isNotEmpty()) {
             conn.sendUnlockHost(settings.unlockPassword)
             if (closeDrawer && ::drawerLayout.isInitialized) {
-                drawerLayout.closeDrawer(GravityCompat.END)
+                drawerLayout.closeEndDrawer()
             }
             showUnlockHintBanner()
         } else {
@@ -923,35 +1204,90 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
     }
 
     private fun renderHostDisplayState(st: HostDisplayState) {
-        if (!::cgHostResolutions.isInitialized || !::cgHostDpiScales.isInitialized) return
+        if (!::cgHostAspectRatios.isInitialized || !::cgHostDpiScales.isInitialized) return
         val statusSuffix = if (st.modified) "（已调整，断开还原）" else ""
+        if (st.width > 0 && st.height > 0 && ::virtualCursorView.isInitialized) {
+            virtualCursorView.setHostDesktopSize(st.width, st.height)
+        }
         tvHostDisplayCurrent.text = if (st.width > 0 && st.height > 0) {
             "当前电脑：${st.width}×${st.height} @${st.hz}Hz · ${st.scale}%$statusSuffix"
         } else {
             "电脑屏幕：读取中..."
         }
+        updateClaritySyncHint(st)
         btnRestoreHostDisplay.isEnabled = st.modified
         btnRestoreHostDisplay.alpha = if (st.modified) 1f else 0.45f
 
+        val padPx = (6f * resources.displayMetrics.density).roundToInt()
+        val minH = 27f * resources.displayMetrics.density
         suppressDisplayChipCallbacks = true
-        cgHostResolutions.removeAllViews()
+        cgHostAspectRatios.removeAllViews()
+
+        val origAspect = if (st.origWidth > 0 && st.origHeight > 0) {
+            st.origWidth.toDouble() / st.origHeight.toDouble()
+        } else if (st.width > 0 && st.height > 0) {
+            st.width.toDouble() / st.height.toDouble()
+        } else {
+            16.0 / 9.0
+        }
+        val (tw, th) = getNativeDisplayMode()
+        val tabletAspect = tw.toDouble() / th.coerceAtLeast(1).toDouble()
+
+        val modeRatios = LinkedHashMap<String, Double>()
         for (m in st.modes) {
+            if (m.width <= 0 || m.height <= 0) continue
+            val (label, valDouble) = canonicalAspectLabel(m.width, m.height)
+            if (!modeRatios.containsKey(label)) {
+                modeRatios[label] = valDouble
+            }
+        }
+        val canonicalOrder = listOf("16:9", "16:10", "3:2", "4:3", "5:4", "5:3", "21:9")
+        val ratioOptions = ArrayList<Triple<String, String, Double>>()
+        ratioOptions.add(Triple("orig", "原屏", origAspect))
+        ratioOptions.add(Triple("tablet", "匹配平板", tabletAspect))
+        for (lbl in canonicalOrder) {
+            val v = modeRatios.remove(lbl)
+            if (v != null) {
+                ratioOptions.add(Triple(lbl, lbl, v))
+            }
+        }
+        for ((lbl, v) in modeRatios) {
+            ratioOptions.add(Triple(lbl, lbl, v))
+        }
+
+        val currentScreenRatioKey = if (st.width > 0 && st.height > 0) {
+            canonicalAspectLabel(st.width, st.height).first
+        } else {
+            "orig"
+        }
+
+        var checkedKey = selectedAspectKey
+        if (checkedKey != "orig" && checkedKey != "tablet" && ratioOptions.none { it.first == checkedKey }) {
+            checkedKey = currentScreenRatioKey
+        }
+
+        for ((key, label, aspectVal) in ratioOptions) {
             val chip = Chip(
                 requireContext(),
                 null,
                 com.google.android.material.R.attr.chipStyle
             ).apply {
-                text = "${m.width}×${m.height}"
-                textSize = 11f
+                text = label
+                textSize = 10.5f
+                chipMinHeight = minH
+                chipStartPadding = padPx.toFloat()
+                chipEndPadding = padPx.toFloat()
                 isCheckable = true
-                isChecked = (m.width == st.width && m.height == st.height)
+                isChecked = (key == checkedKey)
                 setEnsureMinTouchTargetSize(false)
                 setOnClickListener {
                     if (suppressDisplayChipCallbacks) return@setOnClickListener
-                    conn.setHostDisplay(width = m.width, height = m.height)
+                    selectedAspectKey = key
+                    selectedAspectValue = aspectVal
+                    applyRatioAndClarityToHost(sendToHost = true, persistDefaults = true)
                 }
             }
-            cgHostResolutions.addView(chip)
+            cgHostAspectRatios.addView(chip)
         }
 
         cgHostDpiScales.removeAllViews()
@@ -962,7 +1298,10 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 com.google.android.material.R.attr.chipStyle
             ).apply {
                 text = "${sc}%"
-                textSize = 11f
+                textSize = 10.5f
+                chipMinHeight = minH
+                chipStartPadding = padPx.toFloat()
+                chipEndPadding = padPx.toFloat()
                 isCheckable = true
                 isChecked = (sc == st.scale)
                 setEnsureMinTouchTargetSize(false)
@@ -999,12 +1338,12 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
             val avg = smoothedRttMs
             val targetTier = when {
-                avg > 95.0 -> 3
-                avg > 52.0 -> 2
-                avg > 26.0 -> 1
-                avg <= 18.0 -> 0
-                avg <= 40.0 -> minOf(currentGatingTier, 1)
-                avg <= 78.0 -> minOf(currentGatingTier, 2)
+                avg > 180.0 -> 3
+                avg > 110.0 -> 2
+                avg > 55.0 -> 1
+                avg <= 45.0 -> 0
+                avg <= 90.0 -> minOf(currentGatingTier, 1)
+                avg <= 150.0 -> minOf(currentGatingTier, 2)
                 else -> currentGatingTier
             }
             if (targetTier > currentGatingTier) {
@@ -1028,21 +1367,47 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             }
         }
 
+        val allowNative = !isRelay && currentGatingTier <= 1
         val allow2k = !isRelay && currentGatingTier <= 1
         val allow1080p = currentGatingTier <= 2
+        val allow60 = !(isRelay && effectiveRtt > 165L)
         val allow90 = !isRelay && currentGatingTier <= 2
         val allow144 = !isRelay && currentGatingTier <= 1
         val allow200 = !isRelay && currentGatingTier == 0
 
+        setChipAllowed(chipQuickResNative, allowNative)
         setChipAllowed(chipQuickRes2k, allow2k)
         setChipAllowed(chipQuickRes1080p, allow1080p)
+        setChipAllowed(chipQuickFps60, allow60)
         setChipAllowed(chipQuickFps90, allow90)
         setChipAllowed(chipQuickFps144, allow144)
         setChipAllowed(chipQuickFps200, allow200)
 
+        if (::sliderQuickBitrate.isInitialized) {
+            sliderQuickBitrate.isEnabled = !isRelay
+            sliderQuickBitrate.alpha = if (isRelay) 0.45f else 1f
+        }
+        if (::tvQuickNetworkCapHint.isInitialized) {
+            if (isRelay) {
+                tvQuickNetworkCapHint.visibility = View.VISIBLE
+                tvQuickNetworkCapHint.text = if (!allow60) {
+                    "当前为服务器中继（RTT ${effectiveRtt}ms）：已锁定 ≤720p / 30fps"
+                } else {
+                    "当前为服务器中继（RTT ${effectiveRtt}ms）：已锁定 ≤1080p / 60fps"
+                }
+            } else if (currentGatingTier > 0) {
+                tvQuickNetworkCapHint.visibility = View.VISIBLE
+                tvQuickNetworkCapHint.text = "当前网络波动（RTT ${effectiveRtt}ms）：已自动限制高画质档位"
+            } else {
+                tvQuickNetworkCapHint.visibility = View.GONE
+            }
+        }
+
         if (isRelay || tierSteppedWorse) {
             var targetRes = currentResolution
-            if (targetRes == "2k" && !allow2k) {
+            if (targetRes == "native" && !allowNative) {
+                targetRes = if (allow1080p) "1080p" else "720p"
+            } else if (targetRes == "2k" && !allow2k) {
                 targetRes = if (allow1080p) "1080p" else "720p"
             } else if (targetRes == "1080p" && !allow1080p) {
                 targetRes = "720p"
@@ -1052,6 +1417,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             if (targetFps > 144 && !allow200) targetFps = 144
             if (targetFps > 90 && !allow144) targetFps = 90
             if (targetFps > 60 && !allow90) targetFps = 60
+            if (targetFps > 30 && !allow60) targetFps = 30
 
             if (targetRes != currentResolution || targetFps != currentFps) {
                 suppressQuickChipCallbacks = true
@@ -1091,14 +1457,17 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
     private fun syncExternalMouseButtons(newMask: Int) {
         val changed = extMouseBtnMask xor newMask
+        val useAbs = isClientCursorActive()
+        val ax = if (useAbs) cursorX else null
+        val ay = if (useAbs) cursorY else null
         if ((changed and MotionEvent.BUTTON_PRIMARY) != 0) {
-            conn.sendMouseButton("left", (newMask and MotionEvent.BUTTON_PRIMARY) != 0)
+            conn.sendMouseButton("left", (newMask and MotionEvent.BUTTON_PRIMARY) != 0, ax, ay)
         }
         if ((changed and MotionEvent.BUTTON_SECONDARY) != 0) {
-            conn.sendMouseButton("right", (newMask and MotionEvent.BUTTON_SECONDARY) != 0)
+            conn.sendMouseButton("right", (newMask and MotionEvent.BUTTON_SECONDARY) != 0, ax, ay)
         }
         if ((changed and MotionEvent.BUTTON_TERTIARY) != 0) {
-            conn.sendMouseButton("middle", (newMask and MotionEvent.BUTTON_TERTIARY) != 0)
+            conn.sendMouseButton("middle", (newMask and MotionEvent.BUTTON_TERTIARY) != 0, ax, ay)
         }
         extMouseBtnMask = newMask
     }
@@ -1119,6 +1488,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             updatePointerCaptureState()
             cursorX = nx
             cursorY = ny
+            updateLocalCursorOverlay(nx, ny)
             conn.sendMouseMove(nx, ny)
             syncExternalMouseButtons(event.buttonState)
             return true
@@ -1126,6 +1496,9 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
         // Stylus passthrough
         if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+            cursorX = nx
+            cursorY = ny
+            updateLocalCursorOverlay(nx, ny)
             conn.sendMouseMove(nx, ny)
             val isSecondary = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
             when (event.actionMasked) {
@@ -1138,10 +1511,11 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             return true
         }
 
-        if (touchMode == "trackpad") {
-            return handleVirtualMouseTouch(event, w, h, nx, ny)
+        return if (touchMode == "trackpad") {
+            handleDirectMouseTouch(event, w, h, nx, ny)
+        } else {
+            handleUnifiedTouch(event, w, h, nx, ny)
         }
-        return handleUnifiedTouch(event, w, h, nx, ny)
     }
 
     private fun resetTwoFingerScroll(avgX: Float, avgY: Float, w: Float, h: Float) {
@@ -1175,16 +1549,16 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
 
         val speedDp = hypot(scrollVelX, scrollVelY)
         val gain = when {
-            speedDp <= 180f -> 0.78f
-            speedDp >= 750f -> 1.60f
-            else -> 0.78f + (speedDp - 180f) / (750f - 180f) * (1.45f - 0.78f)
+            speedDp <= 160f -> 3.4f
+            speedDp >= 750f -> 6.4f
+            else -> 3.4f + (speedDp - 160f) / 590f * 3.0f
         }
 
         scrollRemX += dxDp * gain * 0.85f
         scrollRemY += dyDp * gain
 
-        val emitDx = if (abs(scrollRemX) >= 4f) scrollRemX.roundToInt() else 0
-        val emitDy = if (abs(scrollRemY) >= 4f) scrollRemY.roundToInt() else 0
+        val emitDx = if (abs(scrollRemX) >= 6f) scrollRemX.roundToInt() else 0
+        val emitDy = if (abs(scrollRemY) >= 6f) scrollRemY.roundToInt() else 0
         if (emitDx != 0) scrollRemX -= emitDx
         if (emitDy != 0) scrollRemY -= emitDy
 
@@ -1206,8 +1580,8 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         val speedDp = hypot(scrollVelX, scrollVelY)
         if (speedDp <= 340f) return
 
-        flingVelX = (scrollVelX * 0.016f * 0.65f).coerceIn(-38f, 38f)
-        flingVelY = (scrollVelY * 0.016f * 0.78f).coerceIn(-46f, 46f)
+        flingVelX = (scrollVelX * 0.016f * 2.2f).coerceIn(-120f, 120f)
+        flingVelY = (scrollVelY * 0.016f * 2.8f).coerceIn(-150f, 150f)
         if (abs(flingVelX) >= 2.0f || abs(flingVelY) >= 2.0f) {
             flingWithCoords = sendWithOrigin
             flingActive = true
@@ -1238,7 +1612,6 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             MotionEvent.ACTION_DOWN -> {
                 stopScrollInertia()
                 mainHandler.removeCallbacks(longPressRunnable)
-                virtualCursorView.visibility = View.GONE
                 multiTouchActive = false
                 twoFingerMoved = false
                 movedBeyondSlop = false
@@ -1364,7 +1737,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
         return true
     }
 
-    private fun handleVirtualMouseTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
+    private fun handleDirectMouseTouch(event: MotionEvent, w: Float, h: Float, nx: Float, ny: Float): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 stopScrollInertia()
@@ -1389,9 +1762,10 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 val moveY = if (isChainDown) lastTapNormY else ny
                 cursorX = moveX
                 cursorY = moveY
+                updateLocalCursorOverlay(moveX, moveY)
                 conn.sendMouseMove(moveX, moveY)
                 if (!vMouseLeftHeld) {
-                    mainHandler.postDelayed(longPressRunnable, 380L)
+                    mainHandler.postDelayed(longPressRunnable, 360L)
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1417,32 +1791,22 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                     if (!twoFingerMoved && hypot(avgX - lastTwoFingerX, avgY - lastTwoFingerY) > touchSlop * 0.6f) {
                         twoFingerMoved = true
                     }
-                    handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = false)
+                    handleTwoFingerScrollMove(avgX, avgY, sendWithOrigin = true)
                 } else if (event.pointerCount == 1 && !multiTouchActive) {
-                    if (longPressFired) {
-                        if (!longPressTextDragActive && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop * 0.5f) {
+                    if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
+                        movedBeyondSlop = true
+                        lastTapUpTimeMs = 0L
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        if (!vMouseLeftHeld && !longPressFired) {
                             longPressTextDragActive = true
-                            lastTapUpTimeMs = 0L
                             conn.sendMouseButton("left", true, downNormX, downNormY)
-                            cursorX = nx
-                            cursorY = ny
-                            conn.sendMouseMove(nx, ny)
-                        } else if (longPressTextDragActive) {
-                            cursorX = nx
-                            cursorY = ny
-                            conn.sendMouseMove(nx, ny)
                         }
-                    } else {
-                        if (!movedBeyondSlop && hypot(event.x - downTouchX, event.y - downTouchY) > touchSlop) {
-                            movedBeyondSlop = true
-                            lastTapUpTimeMs = 0L
-                            mainHandler.removeCallbacks(longPressRunnable)
-                        }
-                        if (movedBeyondSlop || vMouseLeftHeld) {
-                            cursorX = nx
-                            cursorY = ny
-                            conn.sendMouseMove(nx, ny)
-                        }
+                    }
+                    if (longPressTextDragActive || vMouseLeftHeld || movedBeyondSlop) {
+                        cursorX = nx
+                        cursorY = ny
+                        updateLocalCursorOverlay(nx, ny)
+                        conn.sendMouseMove(nx, ny)
                     }
                     lastTouchX = event.x
                     lastTouchY = event.y
@@ -1451,9 +1815,9 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount == 2 && multiTouchActive) {
                     if (!twoFingerMoved) {
-                        clickAtCurrentCursor("right")
+                        conn.sendMouseClick(scrollOriginNormX, scrollOriginNormY, "right")
                     } else {
-                        maybeStartScrollInertia(sendWithOrigin = false)
+                        maybeStartScrollInertia(sendWithOrigin = true)
                     }
                 }
             }
@@ -1518,6 +1882,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     cursorX = nx
                     cursorY = ny
+                    updateLocalCursorOverlay(nx, ny)
                     conn.sendMouseMove(nx, ny)
                     return true
                 }
@@ -1585,6 +1950,45 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                     }
                     tvStreamStats.setTextColor(requireContext().getColor(colorRes))
                     updateNetworkGating(st.path, st.rttMs)
+                    val nowUptime = SystemClock.uptimeMillis()
+                    if (st.fps <= 0 || st.rttMs >= 350L) {
+                        if (poorStreamStartMs == 0L) poorStreamStartMs = nowUptime
+                        if (nowUptime - poorStreamStartMs >= 6000L) {
+                            maybeShowStreamRescueBanner(
+                                if (st.fps <= 0) "画面暂无帧率输出，可切保底 Shell" else "网络高延迟 (${st.rttMs}ms)，可切保底 Shell"
+                            )
+                        }
+                    } else if (st.fps >= 5 && st.rttMs < 250L) {
+                        poorStreamStartMs = 0L
+                        streamStallStartMs = 0L
+                        if (::llStreamRescueBanner.isInitialized) {
+                            llStreamRescueBanner.visibility = View.GONE
+                        }
+                    }
+                }
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            conn.connectionPath.collectLatest { path ->
+                updateNetworkGating(path, conn.stats.value?.rttMs ?: 0L)
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            conn.cursorShape.collectLatest { shape ->
+                if (::virtualCursorView.isInitialized) {
+                    virtualCursorView.setCursorShape(shape)
+                }
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            conn.remoteCursor.collectLatest { rc ->
+                if (::virtualCursorView.isInitialized &&
+                    isClientCursorActive() &&
+                    SystemClock.uptimeMillis() - lastLocalAbsMoveMs > 220L
+                ) {
+                    cursorX = rc.x
+                    cursorY = rc.y
+                    virtualCursorView.setCursorPosition(rc.x, rc.y)
                 }
             }
         }
@@ -1624,6 +2028,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
             conn.connectionState.collectLatest { state ->
                 when (state) {
                     ConnectionState.CONNECTED -> {
+                        streamStallStartMs = 0L
                         if (wasReconnecting) {
                             wasReconnecting = false
                             val cfg = main.activeConfig
@@ -1645,6 +2050,12 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                             wasReconnecting = true
                             tvStreamStats.text = "自动重连中..."
                             tvStreamStats.setTextColor(requireContext().getColor(R.color.xb_warning))
+                            val now = SystemClock.uptimeMillis()
+                            if (streamStallStartMs == 0L) {
+                                streamStallStartMs = now
+                            } else if (now - streamStallStartMs >= 4000L) {
+                                maybeShowStreamRescueBanner("直连重连较慢，可切换公共保底 Shell")
+                            }
                         }
                     }
                     ConnectionState.ERROR -> {
@@ -1652,12 +2063,20 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                             wasReconnecting = true
                             tvStreamStats.text = "连接断开"
                             tvStreamStats.setTextColor(requireContext().getColor(R.color.xb_error))
+                            maybeShowStreamRescueBanner("串流连接失败，可一键切换公共保底 Shell")
                         }
                     }
                     else -> {}
                 }
             }
         }
+    }
+
+    private fun maybeShowStreamRescueBanner(msg: String) {
+        if (userExiting || !::llStreamRescueBanner.isInitialized || !::tvStreamRescueMsg.isInitialized) return
+        if (SystemClock.uptimeMillis() < rescueBannerDismissedUntilMs) return
+        tvStreamRescueMsg.text = msg
+        llStreamRescueBanner.visibility = View.VISIBLE
     }
 
     private fun showUnlockPasswordDialog(sendImmediately: Boolean) {
@@ -1691,7 +2110,7 @@ class StreamingFragment : Fragment(), SurfaceHolder.Callback, InputManager.Input
                 }
                 if (sendImmediately || isHostLocked) {
                     conn.sendUnlockHost(pw)
-                    drawerLayout.closeDrawer(GravityCompat.END)
+                    drawerLayout.closeEndDrawer()
                     showUnlockHintBanner()
                 } else {
                     Toast.makeText(ctx, if (pw.isEmpty()) "已保存为无密码一键解锁" else "解锁密码已保存", Toast.LENGTH_SHORT).show()

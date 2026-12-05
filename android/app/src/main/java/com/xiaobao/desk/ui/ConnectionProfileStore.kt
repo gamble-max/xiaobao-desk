@@ -184,4 +184,20 @@ class ConnectionProfileStore(context: Context) {
         saveAll(list)
         return list
     }
+
+    fun syncStreamDefaultsToAll(resolution: String, fps: Int, codec: String, bitrateMbps: Int) {
+        val normRes = normalizeResolutionTier(resolution)
+        val clampedFps = fps.coerceIn(30, 200)
+        val validCodec = if (codec.trim().lowercase() == "hevc") "hevc" else "h264"
+        val clampedBitrate = bitrateMbps.coerceIn(2, 32)
+        val updated = loadAll().map { p ->
+            p.copy(
+                resolution = normRes,
+                fps = clampedFps,
+                codec = validCodec,
+                bitrateMbps = clampedBitrate
+            )
+        }
+        saveAll(updated)
+    }
 }

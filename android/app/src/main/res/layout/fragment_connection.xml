@@ -228,6 +228,13 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/chipResNative"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="原画" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/chipRes480p"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
@@ -408,5 +415,15 @@
             android:text="Ready."
             android:textColor="@color/xb_text_muted"
             android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnFallbackRelayShell"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="8dp"
+            android:text="网络受限？开启公共保底 Shell（免 VPS · 端到端加密）"
+            android:visibility="gone"
+            app:cornerRadius="12dp" />
     </LinearLayout>
 </ScrollView>

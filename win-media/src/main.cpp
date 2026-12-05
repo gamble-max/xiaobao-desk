@@ -14,8 +14,10 @@
 #include "json_mini.h"
 #include "privacy_screen.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -174,19 +176,21 @@ std::string base64_encode(const uint8_t* data, size_t len) {
 }
 
 void cap_encode_dimensions(uint32_t src_w, uint32_t src_h, uint32_t& dst_w, uint32_t& dst_h) {
-    constexpr uint32_t kMaxEdge = 1920;
-    uint32_t w = (src_w > 0) ? (src_w & ~15u) : 1920;
-    uint32_t h = (src_h > 0) ? (src_h & ~15u) : 1088;
-    uint32_t max_edge = (w > h) ? w : h;
-    if (max_edge > kMaxEdge) {
-        double scale = static_cast<double>(kMaxEdge) / static_cast<double>(max_edge);
-        w = static_cast<uint32_t>(w * scale) & ~15u;
-        h = static_cast<uint32_t>(h * scale) & ~15u;
+    constexpr uint32_t kMaxW = 2560;
+    constexpr uint32_t kMaxH = 1600;
+    uint32_t w = (src_w > 0) ? (src_w & ~1u) : 1920;
+    uint32_t h = (src_h > 0) ? (src_h & ~1u) : 1080;
+    if (w > kMaxW || h > kMaxH) {
+        double scale_w = static_cast<double>(kMaxW) / static_cast<double>(w);
+        double scale_h = static_cast<double>(kMaxH) / static_cast<double>(h);
+        double scale = (scale_w < scale_h) ? scale_w : scale_h;
+        w = static_cast<uint32_t>(w * scale + 0.5) & ~1u;
+        h = static_cast<uint32_t>(h * scale + 0.5) & ~1u;
     }
-    if (w < 640) w = 640;
-    if (h < 368) h = 368;
-    dst_w = w & ~15u;
-    dst_h = h & ~15u;
+    if (w < 480) w = 480;
+    if (h < 272) h = 272;
+    dst_w = w & ~1u;
+    dst_h = h & ~1u;
 }
 
 void fit_encode_dimensions(uint32_t src_w, uint32_t src_h, uint32_t req_w, uint32_t req_h,
@@ -203,14 +207,14 @@ void fit_encode_dimensions(uint32_t src_w, uint32_t src_h, uint32_t req_w, uint3
         w = static_cast<uint32_t>(sw * scale + 0.5);
         h = static_cast<uint32_t>(sh * scale + 0.5);
     }
-    w &= ~15u;
-    h &= ~15u;
+    w &= ~1u;
+    h &= ~1u;
     if (w < 480) w = 480;
     if (w > 2560) w = 2560;
     if (h < 272) h = 272;
     if (h > 1600) h = 1600;
-    out_w = w & ~15u;
-    out_h = h & ~15u;
+    out_w = w & ~1u;
+    out_h = h & ~1u;
 }
 
 int run_selftest() {
@@ -492,6 +496,8 @@ int main(int argc, char** argv) {
     std::atomic<bool> force_idr{true};
     std::atomic<bool> client_cursor_mode{false};
     std::atomic<bool> force_cursor_shape{false};
+    std::atomic<bool> force_cursor_pos{false};
+    std::atomic<int64_t> last_abs_mouse_ms{0};
     HANDLE input_wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     auto send_video_config = [&](uint32_t w, uint32_t h, uint32_t fps, xb::VideoCodec codec) {
@@ -527,6 +533,11 @@ int main(int argc, char** argv) {
                 std::string s(payload.begin(), payload.end());
                 xb::JsonValue jv;
                 if (xb::JsonParser::parse(s, jv)) {
+                    std::string itype = jv.get_string("type");
+                    if (itype == "mouse_move" || itype == "mouse_rel" || itype == "mouse_click" ||
+                        (itype == "mouse_btn" && jv.get("x") != nullptr)) {
+                        last_abs_mouse_ms.store(now_ms_fn(), std::memory_order_relaxed);
+                    }
                     input_ctrl.HandleInputJson(jv);
                 }
             } else if (ch == xb::ChannelId::CTRL) {
@@ -585,6 +596,44 @@ int main(int argc, char** argv) {
                             reinit_capture.store(true);
                             reconfig_encoder.store(true);
                             force_idr.store(true);
+                        }
+                        ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                    } else if (action == "set_ratio_clarity") {
+                        double aspect = jv.get_double("aspect", 0.0);
+                        int target_h = static_cast<int>(jv.get_int("target_height", 0));
+                        bool restore_orig_ratio = jv.get_bool("restore_orig_ratio", false);
+                        int64_t fps = jv.get_int("fps", -1);
+                        int64_t br = jv.get_int("bitrate_kbps", -1);
+                        std::string codec = jv.get_string("codec", "");
+                        uint32_t sw = capture.DesktopWidth();
+                        uint32_t sh = capture.DesktopHeight();
+                        std::string derr;
+                        if (display_ctrl.ApplyRatioClarity(aspect, target_h, restore_orig_ratio, sw, sh, derr)) {
+                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            if (fps >= 1 && fps <= 240) pending_cfg.fps = static_cast<uint32_t>(fps);
+                            if (br >= 200) pending_cfg.bitrate_kbps = static_cast<uint32_t>(br);
+                            if (!codec.empty()) {
+                                pending_cfg.codec = (codec == "hevc" || codec == "h265")
+                                    ? xb::VideoCodec::HEVC : xb::VideoCodec::H264;
+                            }
+                            if (target_h <= 0 || std::abs(static_cast<int>(sh) - target_h) <= 120) {
+                                pending_cfg.req_width = 0;
+                                pending_cfg.req_height = 0;
+                            } else {
+                                uint32_t th = static_cast<uint32_t>(std::clamp(target_h, 272, 1600)) & ~1u;
+                                uint32_t tw = static_cast<uint32_t>(std::lround(static_cast<double>(th) * sw / std::max(1u, sh))) & ~1u;
+                                if (tw > 2560) {
+                                    th = static_cast<uint32_t>(std::lround(2560.0 * sh / std::max(1u, sw))) & ~1u;
+                                    tw = 2560;
+                                }
+                                pending_cfg.req_width = tw & ~1u;
+                                pending_cfg.req_height = th & ~1u;
+                            }
+                            reinit_capture.store(true);
+                            reconfig_encoder.store(true);
+                            force_idr.store(true);
+                        } else if (!derr.empty()) {
+                            ipc.SendCtrlJson("{\"type\":\"error\",\"message\":\"" + xb::json_escape(derr) + "\"}");
                         }
                         ipc.SendCtrlJson(display_ctrl.QueryStateJson());
                     } else if (action == "set") {
@@ -661,7 +710,11 @@ int main(int argc, char** argv) {
                 } else if (type == "client_cursor") {
                     bool en = jv.get_bool("enable", false);
                     client_cursor_mode.store(en);
-                    if (en) force_cursor_shape.store(true);
+                    capture.SetHostCursorBurnIn(!en);
+                    if (en) {
+                        force_cursor_shape.store(true);
+                        force_cursor_pos.store(true);
+                    }
                 } else if (type == "desktop_action") {
                     std::string cmd = jv.get_string("cmd");
                     if (cmd == "unlock") {
@@ -746,6 +799,8 @@ int main(int argc, char** argv) {
     HCURSOR last_hcursor = nullptr;
     bool last_shape_vis = false;
     HCURSOR last_shape_hcursor = nullptr;
+    int64_t last_cursor_pos_send_ms = 0;
+    bool cursor_pos_dirty = false;
     uint64_t video_frames_sent = 0;
     uint64_t interval_frames = 0;
     EncoderConfig active_cfg = pending_cfg;
@@ -796,10 +851,13 @@ int main(int argc, char** argv) {
             std::string rerr;
             int req_idx = requested_output_idx.exchange(-1);
             if (req_idx >= 0) {
-                capture.SetOutputIndex(static_cast<uint32_t>(req_idx), rerr);
+                if (capture.SetOutputIndex(static_cast<uint32_t>(req_idx), rerr)) {
+                    ipc.SendCtrlJson(display_ctrl.QueryStateJson());
+                }
             } else {
                 capture.ReinitDuplication(rerr);
             }
+            force_cursor_pos.store(true);
             RECT cur_rect = capture.CurrentOutputRect();
             input_ctrl.SetTargetRect(cur_rect);
             if (capture.ConsumeAdapterChanged() ||
@@ -821,7 +879,7 @@ int main(int argc, char** argv) {
                 fit_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(),
                                       next_cfg.req_width, next_cfg.req_height,
                                       next_cfg.width, next_cfg.height);
-            } else if (next_cfg.width == 0 || next_cfg.height == 0) {
+            } else {
                 cap_encode_dimensions(capture.DesktopWidth(), capture.DesktopHeight(), next_cfg.width, next_cfg.height);
             }
             if (next_cfg.codec == active_cfg.codec &&
@@ -858,7 +916,7 @@ int main(int argc, char** argv) {
 
         ID3D11Texture2D* bgra_tex = nullptr;
         bool access_lost = false;
-        int wait_ms = static_cast<int>(frame_interval_us / 1000);
+        int wait_ms = std::min<int>(static_cast<int>(frame_interval_us / 1000), 5);
         if (wait_ms < 2) wait_ms = 2;
 
         (void)capture.AcquireFrame(wait_ms, &bgra_tex, access_lost);
@@ -914,6 +972,33 @@ int main(int argc, char** argv) {
                             last_shape_vis = true;
                         }
                     }
+                    if (force_cursor_pos.exchange(false) || vis != last_cur_vis ||
+                        ci.ptScreenPos.x != last_cur_x || ci.ptScreenPos.y != last_cur_y) {
+                        cursor_pos_dirty = true;
+                    }
+                    if (cursor_pos_dirty) {
+                        int64_t now_cur_ms = now_ms_fn();
+                        if ((now_cur_ms - last_abs_mouse_ms.load(std::memory_order_relaxed) >= 55 || !vis) &&
+                            (now_cur_ms - last_cursor_pos_send_ms >= 16 || !vis)) {
+                            last_cur_vis = vis;
+                            last_cur_x = ci.ptScreenPos.x;
+                            last_cur_y = ci.ptScreenPos.y;
+                            last_cursor_pos_send_ms = now_cur_ms;
+                            cursor_pos_dirty = false;
+                            RECT out_rect = capture.CurrentOutputRect();
+                            double nx = std::clamp((ci.ptScreenPos.x - out_rect.left) /
+                                                   double((std::max<LONG>)(1, out_rect.right - out_rect.left - 1)),
+                                                   0.0, 1.0);
+                            double ny = std::clamp((ci.ptScreenPos.y - out_rect.top) /
+                                                   double((std::max<LONG>)(1, out_rect.bottom - out_rect.top - 1)),
+                                                   0.0, 1.0);
+                            char cbuf[128];
+                            snprintf(cbuf, sizeof(cbuf),
+                                     "{\"type\":\"cursor\",\"x\":%.5f,\"y\":%.5f,\"v\":%s}",
+                                     nx, ny, vis ? "true" : "false");
+                            ipc.SendCtrlJson(cbuf);
+                        }
+                    }
                 } else {
                     if (vis != last_cur_vis || (vis && (ci.ptScreenPos.x != last_cur_x || ci.ptScreenPos.y != last_cur_y || ci.hCursor != last_hcursor))) {
                         last_cur_vis = vis;
@@ -935,6 +1020,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        bool frame_encoded_this_iter = false;
         if (bgra_tex) {
             if (!use_client_cursor) {
                 bgra_tex = capture.CompositeCursorGpu(bgra_tex);
@@ -956,6 +1042,7 @@ int main(int argc, char** argv) {
                 if (ok) {
                     if (!encoded_frames.empty()) {
                         awaiting_output = false;
+                        frame_encoded_this_iter = true;
                     }
                     for (const auto& ef : encoded_frames) {
                         std::vector<uint8_t> pkt(9 + ef.annexb.size());
@@ -999,7 +1086,7 @@ int main(int argc, char** argv) {
         if (elapsed_us + 1000 < frame_interval_us) {
             DWORD sleep_ms = static_cast<DWORD>((frame_interval_us - elapsed_us) / 1000);
             if (sleep_ms > 0) {
-                if (input_wake_ev) {
+                if (!frame_encoded_this_iter && input_wake_ev) {
                     WaitForSingleObject(input_wake_ev, sleep_ms);
                 } else {
                     Sleep(sleep_ms);

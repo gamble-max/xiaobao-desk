@@ -5,8 +5,13 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -154,5 +159,81 @@ func TestUDPInputProbeAck(t *testing.T) {
 	case got := <-gotCh:
 		t.Fatalf("probe packet should not be delivered to onInput, got %q", got)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func makeTestTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  priv,
+		}},
+	}
+}
+
+func TestListenerSetOnReady(t *testing.T) {
+	tlsCfg := makeTestTLSConfig(t)
+
+	// Case 1: bind succeeds -> onReady fires
+	ln := NewListener("127.0.0.1:0", tlsCfg, nil)
+	readyCh := make(chan struct{}, 1)
+	ln.SetOnReady(func() {
+		readyCh <- struct{}{}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ln.Serve(ctx)
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-errCh:
+		t.Fatalf("Serve exited before onReady: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onReady")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Serve returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Serve to stop")
+	}
+
+	// Case 2: bind fails on occupied port -> onReady must NOT fire
+	occ, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer occ.Close()
+
+	lnFail := NewListener(occ.Addr().String(), tlsCfg, nil)
+	failReady := false
+	lnFail.SetOnReady(func() {
+		failReady = true
+	})
+	if err := lnFail.Serve(context.Background()); err == nil {
+		t.Fatal("expected Serve to fail on occupied port")
+	}
+	if failReady {
+		t.Fatal("onReady must not fire when bind fails")
 	}
 }

@@ -10,278 +10,90 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="14dp">
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp">
 
-        <!-- Header: Title + Exit Stream -->
+        <!-- Header: Title + Peripherals + Exit Stream -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="36dp"
-            android:layout_marginBottom="8dp"
+            android:layout_height="32dp"
+            android:layout_marginBottom="4dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <TextView
-                android:layout_width="0dp"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
                 android:text="快捷控制"
                 android:textColor="@color/xb_primary"
-                android:textSize="15sp"
+                android:textSize="14sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvPeripheralStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="未接入外设"
+                android:textColor="@color/xb_text_muted"
+                android:textSize="10.5sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnExitStream"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="30dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="12dp"
+                android:paddingHorizontal="10dp"
                 android:text="退出串流"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 app:cornerRadius="8dp" />
         </LinearLayout>
 
         <TextView
-            android:id="@+id/tvPeripheralStatus"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
-            android:text="外设直通：未检测到外接键鼠/手柄"
-            android:textColor="@color/xb_text_secondary"
-            android:textSize="12sp" />
-
-        <!-- Touch Mode 2-Way Switch -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="操控模式"
-            android:textColor="@color/xb_text_secondary"
-            android:textSize="11sp" />
-
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/cgQuickTouchMode"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            app:chipSpacingHorizontal="6dp"
-            app:selectionRequired="true"
-            app:singleSelection="true">
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickModeNativeTouch"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="触控模式"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickModeTrackpad"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="精准鼠标"
-                android:textSize="11sp" />
-        </com.google.android.material.chip.ChipGroup>
-
-        <!-- Resolution Tier -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="清晰度"
-            android:textColor="@color/xb_text_secondary"
-            android:textSize="11sp" />
-
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/cgQuickResolution"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            app:chipSpacingHorizontal="6dp"
-            app:selectionRequired="true"
-            app:singleSelection="true">
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickRes480p"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="480p"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickRes720p"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="720p"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickRes1080p"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="1080p"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickRes2k"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="2K"
-                android:textSize="11sp" />
-        </com.google.android.material.chip.ChipGroup>
-
-        <!-- FPS Cap -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="帧率上限"
-            android:textColor="@color/xb_text_secondary"
-            android:textSize="11sp" />
-
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/cgQuickFps"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            app:chipSpacingHorizontal="6dp"
-            app:selectionRequired="true"
-            app:singleSelection="true">
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickFps30"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="30"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickFps60"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="60"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickFps90"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="90"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickFps144"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="144"
-                android:textSize="11sp" />
-
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipQuickFps200"
-                style="@style/Widget.Material3.Chip.Filter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="200"
-                android:textSize="11sp" />
-        </com.google.android.material.chip.ChipGroup>
-
-        <!-- Mouse Sensitivity Slider -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="鼠标灵敏度（DPI 倍率）"
-                android:textColor="@color/xb_text_secondary"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/tvQuickMouseSensitivity"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="1.2x"
-                android:textColor="@color/xb_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <com.google.android.material.slider.Slider
-            android:id="@+id/sliderQuickMouseSensitivity"
+            android:id="@+id/tvQuickNetworkCapHint"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="4dp"
-            android:stepSize="0.1"
-            android:value="1.2"
-            android:valueFrom="0.5"
-            android:valueTo="3.0" />
+            android:text=""
+            android:textColor="@color/xb_warning"
+            android:textSize="10.5sp"
+            android:visibility="gone" />
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:layout_marginVertical="4dp"
-            android:background="@color/xb_border_subtle" />
-
-        <!-- Host Display Resolution & DPI Scaling -->
+        <!-- Live Display Info -->
         <TextView
             android:id="@+id/tvHostDisplayCurrent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="4dp"
-            android:text="电脑屏幕：读取中..."
-            android:textColor="@color/xb_text_secondary"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="当前电脑：读取中..."
+            android:textColor="@color/xb_text_primary"
             android:textSize="11sp" />
 
-        <LinearLayout
+        <TextView
+            android:id="@+id/tvClaritySyncHint"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="6dp"
-            android:orientation="horizontal">
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="清晰度匹配中..."
+            android:textColor="@color/xb_text_muted"
+            android:textSize="10sp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnMatchTabletAspect"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="0dp"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:text="匹配平板比例"
-                android:textSize="11sp"
-                app:cornerRadius="8dp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnRestoreHostDisplay"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="0dp"
-                android:layout_height="34dp"
-                android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:text="还原原始显示"
-                android:textSize="11sp"
-                app:cornerRadius="8dp" />
-        </LinearLayout>
-
+        <!-- Simplified Aspect Ratio -->
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="电脑屏幕分辨率（断开自动还原）"
+            android:text="画面比例（断开自动还原）"
             android:textColor="@color/xb_text_secondary"
-            android:textSize="11sp" />
+            android:textSize="10.5sp" />
 
         <HorizontalScrollView
             android:layout_width="match_parent"
@@ -290,123 +102,525 @@
             android:scrollbars="none">
 
             <com.google.android.material.chip.ChipGroup
-                android:id="@+id/cgHostResolutions"
+                android:id="@+id/cgHostAspectRatios"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                app:chipSpacingHorizontal="6dp"
-                app:selectionRequired="false"
+                app:chipSpacingHorizontal="4dp"
+                app:selectionRequired="true"
                 app:singleLine="true"
                 app:singleSelection="true" />
         </HorizontalScrollView>
 
+        <!-- Clarity -->
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Windows 系统缩放"
+            android:text="清晰度（按当前比例调整像素）"
             android:textColor="@color/xb_text_secondary"
-            android:textSize="11sp" />
+            android:textSize="10.5sp" />
 
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/cgHostDpiScales"
+        <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            app:chipSpacingHorizontal="6dp"
-            app:selectionRequired="false"
-            app:singleSelection="true" />
+            android:layout_marginBottom="4dp"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/cgQuickResolution"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="4dp"
+                app:selectionRequired="true"
+                app:singleLine="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickResNative"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="原画"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickRes480p"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="480p"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickRes720p"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="720p"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickRes1080p"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="1080p"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickRes2k"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="2K"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
+        <!-- FPS Cap -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="帧率上限"
+            android:textColor="@color/xb_text_secondary"
+            android:textSize="10.5sp" />
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/cgQuickFps"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="4dp"
+                app:selectionRequired="true"
+                app:singleLine="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickFps30"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="30"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickFps60"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="60"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickFps90"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="90"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickFps144"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="144"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickFps200"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="200"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
+        <!-- Inline Touch Mode -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:text="操控"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="10.5sp" />
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/cgQuickTouchMode"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="4dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickModeNativeTouch"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="触控模式"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickModeTrackpad"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="精准鼠标"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="27dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+            </com.google.android.material.chip.ChipGroup>
+        </LinearLayout>
+
+        <!-- Inline Codec -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:text="编码"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="10.5sp" />
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/cgQuickCodec"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="4dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickCodecH264"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="H.264"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="26dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipQuickCodecHevc"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="H.265"
+                    android:textSize="10.5sp"
+                    app:chipEndPadding="5dp"
+                    app:chipMinHeight="26dp"
+                    app:chipStartPadding="5dp"
+                    app:ensureMinTouchTargetSize="false" />
+            </com.google.android.material.chip.ChipGroup>
+        </LinearLayout>
+
+        <!-- Inline Windows DPI Scale -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:text="缩放"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="10.5sp" />
+
+            <HorizontalScrollView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:scrollbars="none">
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/cgHostDpiScales"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    app:chipSpacingHorizontal="4dp"
+                    app:selectionRequired="false"
+                    app:singleLine="true"
+                    app:singleSelection="true" />
+            </HorizontalScrollView>
+        </LinearLayout>
+
+        <!-- Bitrate Slider -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="码率上限"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="10.5sp" />
+
+            <TextView
+                android:id="@+id/tvQuickBitrate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="6 Mbps"
+                android:textColor="@color/xb_primary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderQuickBitrate"
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:stepSize="1"
+            android:value="6"
+            android:valueFrom="2"
+            android:valueTo="32"
+            app:haloRadius="13dp"
+            app:thumbRadius="6.5dp"
+            app:trackHeight="3.5dp" />
+
+        <!-- Mouse Sensitivity Slider (Integer 5..30 mapped to 0.5x..3.0x) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="鼠标灵敏度"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="10.5sp" />
+
+            <TextView
+                android:id="@+id/tvQuickMouseSensitivity"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1.2x"
+                android:textColor="@color/xb_primary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderQuickMouseSensitivity"
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:stepSize="1"
+            android:value="12"
+            android:valueFrom="5"
+            android:valueTo="30"
+            app:haloRadius="13dp"
+            app:thumbRadius="6.5dp"
+            app:trackHeight="3.5dp" />
 
         <!-- Compact Switches -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
+            android:layout_height="26dp"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <LinearLayout
+            <TextView
                 android:layout_width="0dp"
-                android:layout_height="36dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="本地动态光标"
+                android:textColor="@color/xb_text_primary"
+                android:textSize="11.5sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchLocalDynamicCursor"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="false"
+                android:scaleX="0.76"
+                android:scaleY="0.76" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="26dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="仅观看"
+                android:textColor="@color/xb_text_primary"
+                android:textSize="11.5sp" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchViewOnly"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:scaleX="0.74"
+                android:scaleY="0.74" />
 
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="仅观看"
-                    android:textColor="@color/xb_text_primary"
-                    android:textSize="13sp" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchViewOnly"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:scaleX="0.85"
-                    android:scaleY="0.85" />
-            </LinearLayout>
-
-            <LinearLayout
+            <TextView
                 android:layout_width="0dp"
-                android:layout_height="36dp"
+                android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:gravity="end"
+                android:text="声音"
+                android:textColor="@color/xb_text_primary"
+                android:textSize="11.5sp" />
 
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="串流声音"
-                    android:textColor="@color/xb_text_primary"
-                    android:textSize="13sp" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchStreamAudio"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checked="true"
-                    android:scaleX="0.85"
-                    android:scaleY="0.85" />
-            </LinearLayout>
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchStreamAudio"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:scaleX="0.74"
+                android:scaleY="0.74" />
         </LinearLayout>
 
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:layout_marginVertical="6dp"
+            android:layout_marginVertical="5dp"
             android:background="@color/xb_border_subtle" />
 
-        <!-- Action Buttons -->
+        <!-- Compact 3x2 Quick Action Grid -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
+            android:layout_marginBottom="4dp"
             android:orientation="horizontal">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnShowDesktop"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="30dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:paddingHorizontal="4dp"
                 android:text="显示桌面"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 app:cornerRadius="8dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnRestoreHostDisplay"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="30dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="还原显示"
+                android:textSize="11sp"
+                app:cornerRadius="8dp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:orientation="horizontal">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSwitchMonitor"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:paddingHorizontal="4dp"
                 android:text="切换屏幕"
-                android:textSize="12sp"
+                android:textSize="11sp"
+                app:cornerRadius="8dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnLockHostNow"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="30dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="锁屏电脑"
+                android:textSize="11sp"
                 app:cornerRadius="8dp" />
         </LinearLayout>
 
@@ -416,42 +630,31 @@
             android:orientation="horizontal">
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnLockHostNow"
+                android:id="@+id/btnPrivacyScreen"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="30dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="锁屏 / 解锁"
-                android:textSize="12sp"
+                android:paddingHorizontal="4dp"
+                android:text="隐私黑屏"
+                android:textSize="11sp"
                 app:cornerRadius="8dp" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnPrivacyScreen"
-                style="@style/Widget.Material3.Button.TonalButton"
+                android:id="@+id/btnSwitchToTerminal"
+                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="30dp"
                 android:layout_weight="1"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="隐私黑屏"
-                android:textSize="12sp"
+                android:paddingHorizontal="4dp"
+                android:text="全屏终端"
+                android:textSize="11sp"
                 app:cornerRadius="8dp" />
         </LinearLayout>
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSwitchToTerminal"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="match_parent"
-            android:layout_height="38dp"
-            android:layout_marginTop="8dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="切换至终端（免画面省流量）"
-            android:textSize="12sp"
-            app:cornerRadius="8dp" />
-
     </LinearLayout>
 </ScrollView>

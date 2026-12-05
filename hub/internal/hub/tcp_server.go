@@ -170,6 +170,20 @@ func extractRemoteIP(remote string) string {
 	return ip
 }
 
+func samePublicIP(obsA, obsB string) bool {
+	ipAStr := extractRemoteIP(obsA)
+	ipBStr := extractRemoteIP(obsB)
+	if ipAStr == "" || ipBStr == "" {
+		return false
+	}
+	ipA := net.ParseIP(ipAStr)
+	ipB := net.ParseIP(ipBStr)
+	if ipA == nil || ipB == nil {
+		return false
+	}
+	return ipA.Equal(ipB)
+}
+
 func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 	remote := conn.RemoteAddr().String()
 	remoteIP := extractRemoteIP(remote)
@@ -253,8 +267,10 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 
 	sessionID := NewSessionID()
 	if err := proto.WriteCtrl(conn, map[string]any{
-		"type":       "auth_ok",
-		"session_id": sessionID,
+		"type":          "auth_ok",
+		"session_id":    sessionID,
+		"observed_addr": remote,
+		"observed_ip":   remoteIP,
 	}); err != nil {
 		return
 	}
@@ -295,6 +311,13 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 				"ts":   msg.TS,
 			})
 
+		case "punch_reflect":
+			_ = cs.WriteCtrl(map[string]any{
+				"type":         "punch_reflect_ok",
+				"observed_tcp": remote,
+				"observed_ip":  remoteIP,
+			})
+
 		case "peer_register":
 			hostID := msg.HostID
 			if hostID == "" {
@@ -322,6 +345,8 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 				resp["endpoints"] = rec.Endpoints
 				resp["observed_tcp"] = rec.ObservedTCP
 				resp["observed_udp"] = rec.ObservedUDP
+				resp["client_observed_tcp"] = remote
+				resp["same_public_ip"] = samePublicIP(rec.ObservedTCP, remote)
 				resp["online"] = rec.Control != nil
 			}
 			_ = cs.WriteCtrl(resp)
@@ -341,28 +366,33 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn) {
 			if punchID == "" {
 				punchID = NewSessionID()
 			}
-			s.Registry.RegisterPunch(punchID, cs)
+			sameIP := samePublicIP(rec.ObservedTCP, remote)
+			s.Registry.RegisterPunch(punchID, cs, rec.ObservedTCP, sameIP)
 			_ = rec.Control.WriteCtrl(map[string]any{
-				"type":           "punch_offer",
-				"punch_id":       punchID,
-				"host_id":        rec.HostID,
-				"from_device_id": authedDeviceID,
-				"endpoints":      msg.Endpoints,
+				"type":                "punch_offer",
+				"punch_id":            punchID,
+				"host_id":             rec.HostID,
+				"from_device_id":      authedDeviceID,
+				"endpoints":           msg.Endpoints,
+				"client_observed_tcp": remote,
+				"same_public_ip":      sameIP,
 			})
 
 		case "punch_answer":
-			if clientCS := s.Registry.PopPunch(msg.PunchID); clientCS != nil {
+			if clientCS, hostObsTCP, sameIP := s.Registry.PopPunch(msg.PunchID); clientCS != nil {
 				hostID := msg.HostID
 				if hostID == "" {
 					hostID = registeredHostID
 				}
 				_ = clientCS.WriteCtrl(map[string]any{
-					"type":        "punch_answer",
-					"punch_id":    msg.PunchID,
-					"host_id":     hostID,
-					"found":       true,
-					"cert_sha256": msg.CertSHA256,
-					"endpoints":   msg.Endpoints,
+					"type":              "punch_answer",
+					"punch_id":          msg.PunchID,
+					"host_id":           hostID,
+					"found":             true,
+					"cert_sha256":       msg.CertSHA256,
+					"endpoints":         msg.Endpoints,
+					"host_observed_tcp": hostObsTCP,
+					"same_public_ip":    sameIP,
 				})
 			}
 

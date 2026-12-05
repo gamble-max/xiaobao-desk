@@ -50,12 +50,25 @@ class ConnectionFragment : Fragment() {
     private lateinit var tvBitrateValue: TextView
     private lateinit var btnConnect: MaterialButton
     private lateinit var btnDisconnect: MaterialButton
+    private lateinit var btnFallbackRelayShell: MaterialButton
     private lateinit var tvLog: TextView
+    private val connectHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val showRelayFallbackRunnable = Runnable {
+        if (isAdded && ::btnFallbackRelayShell.isInitialized && (awaitingStreamLaunch || awaitingTerminalLaunch)) {
+            btnFallbackRelayShell.visibility = View.VISIBLE
+        }
+    }
 
     private var activeProfile: ConnectionProfile? = null
     private var totpCode: String = ""
     private var awaitingStreamLaunch = false
     private var awaitingTerminalLaunch = false
+    private var bindingStreamUi = false
+    private val backStackListener = androidx.fragment.app.FragmentManager.OnBackStackChangedListener {
+        if (isAdded && view != null && parentFragmentManager.backStackEntryCount == 0) {
+            refreshSyncedState()
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -81,11 +94,23 @@ class ConnectionFragment : Fragment() {
         tvBitrateValue = view.findViewById(R.id.tvBitrateValue)
         btnConnect = view.findViewById(R.id.btnConnect)
         btnDisconnect = view.findViewById(R.id.btnDisconnect)
+        btnFallbackRelayShell = view.findViewById(R.id.btnFallbackRelayShell)
         tvLog = view.findViewById(R.id.tvConnectionLog)
+        btnFallbackRelayShell.setOnClickListener {
+            awaitingStreamLaunch = false
+            awaitingTerminalLaunch = false
+            connectHandler.removeCallbacks(showRelayFallbackRunnable)
+            val main = requireActivity() as MainActivity
+            main.openPublicFallbackShell(autoFullscreen = true)
+        }
 
         sliderBitrate.addOnChangeListener { _, value, _ ->
             tvBitrateValue.text = "${value.toInt()} Mbps"
+            persistStreamSelectionToStores()
         }
+        chipGroupResolution.setOnCheckedStateChangeListener { _, _ -> persistStreamSelectionToStores() }
+        chipGroupFps.setOnCheckedStateChangeListener { _, _ -> persistStreamSelectionToStores() }
+        chipGroupCodec.setOnCheckedStateChangeListener { _, _ -> persistStreamSelectionToStores() }
 
         btnImportFromBanner.setOnClickListener {
             pastePairingCodeFromClipboard()
@@ -118,21 +143,83 @@ class ConnectionFragment : Fragment() {
         if (activeProfile == null && allProfiles.isNotEmpty()) {
             applyProfile(allProfiles.first())
         } else {
+            bindingStreamUi = true
             checkResolutionChip(appDefaults.defaultResolution)
             checkFpsChip(appDefaults.defaultFps)
             chipGroupCodec.check(if (appDefaults.defaultCodec == "hevc") R.id.chipCodecHevc else R.id.chipCodecH264)
             sliderBitrate.value = appDefaults.defaultBitrateMbps.toFloat().coerceIn(2f, 32f)
             tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
+            bindingStreamUi = false
             renderProfiles(allProfiles)
         }
+        parentFragmentManager.addOnBackStackChangedListener(backStackListener)
         observeConnection()
         scanLanHosts()
         checkClipboardImportBanner()
     }
 
+    override fun onDestroyView() {
+        connectHandler.removeCallbacks(showRelayFallbackRunnable)
+        parentFragmentManager.removeOnBackStackChangedListener(backStackListener)
+        super.onDestroyView()
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshSyncedState()
         checkClipboardImportBanner()
+    }
+
+    private fun refreshSyncedState() {
+        if (!isAdded || !::profileStore.isInitialized) return
+        val appDefaults = AppSettingsStore(requireContext()).load()
+        val allProfiles = profileStore.loadAll()
+        val matched = activeProfile?.let { cur -> allProfiles.firstOrNull { it.id == cur.id } } ?: allProfiles.firstOrNull()
+        bindingStreamUi = true
+        if (matched != null) {
+            activeProfile = matched
+            checkResolutionChip(matched.resolution)
+            checkFpsChip(matched.fps)
+            chipGroupCodec.check(if (matched.codec == "hevc") R.id.chipCodecHevc else R.id.chipCodecH264)
+            sliderBitrate.value = matched.bitrateMbps.toFloat().coerceIn(2f, 32f)
+            tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
+        } else {
+            checkResolutionChip(appDefaults.defaultResolution)
+            checkFpsChip(appDefaults.defaultFps)
+            chipGroupCodec.check(if (appDefaults.defaultCodec == "hevc") R.id.chipCodecHevc else R.id.chipCodecH264)
+            sliderBitrate.value = appDefaults.defaultBitrateMbps.toFloat().coerceIn(2f, 32f)
+            tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
+        }
+        bindingStreamUi = false
+        renderProfiles(allProfiles)
+    }
+
+    private fun persistStreamSelectionToStores() {
+        if (bindingStreamUi || !isAdded) return
+        val res = selectedResolution()
+        val fps = selectedFps()
+        val codec = selectedCodec()
+        val bitrate = sliderBitrate.value.toInt().coerceIn(2, 32)
+        val settingsStore = AppSettingsStore(requireContext())
+        val prev = settingsStore.load()
+        settingsStore.save(
+            prev.copy(
+                defaultResolution = res,
+                defaultFps = fps,
+                defaultCodec = codec,
+                defaultBitrateMbps = bitrate
+            )
+        )
+        activeProfile?.let { cur ->
+            val updated = cur.copy(
+                resolution = res,
+                fps = fps,
+                codec = codec,
+                bitrateMbps = bitrate
+            )
+            activeProfile = updated
+            profileStore.upsert(updated)
+        }
     }
 
     private fun checkClipboardImportBanner() {
@@ -290,6 +377,7 @@ class ConnectionFragment : Fragment() {
 
     private fun applyProfile(p: ConnectionProfile) {
         activeProfile = p
+        bindingStreamUi = true
         checkResolutionChip(p.resolution)
         checkFpsChip(p.fps)
         if (p.codec == "hevc") {
@@ -299,7 +387,14 @@ class ConnectionFragment : Fragment() {
         }
         sliderBitrate.value = p.bitrateMbps.toFloat().coerceIn(2f, 32f)
         tvBitrateValue.text = "${sliderBitrate.value.toInt()} Mbps"
+        bindingStreamUi = false
         renderProfiles(profileStore.loadAll())
+        val st = (activity as? MainActivity)?.connectionManager?.connectionState?.value
+        if (::btnFallbackRelayShell.isInitialized &&
+            (st == ConnectionState.DISCONNECTED || st == ConnectionState.ERROR)
+        ) {
+            btnFallbackRelayShell.visibility = if (canUsePublicFallback()) View.VISIBLE else View.GONE
+        }
     }
 
     private fun renderProfiles(profiles: List<ConnectionProfile>) {
@@ -480,6 +575,7 @@ class ConnectionFragment : Fragment() {
 
     private fun checkResolutionChip(res: String) {
         when (normalizeResolutionTier(res)) {
+            "native" -> chipGroupResolution.check(R.id.chipResNative)
             "480p" -> chipGroupResolution.check(R.id.chipRes480p)
             "720p" -> chipGroupResolution.check(R.id.chipRes720p)
             "2k" -> chipGroupResolution.check(R.id.chipRes2k)
@@ -498,6 +594,7 @@ class ConnectionFragment : Fragment() {
     }
 
     private fun selectedResolution(): String = when (chipGroupResolution.checkedChipId) {
+        R.id.chipResNative -> "native"
         R.id.chipRes480p -> "480p"
         R.id.chipRes720p -> "720p"
         R.id.chipRes2k -> "2k"
@@ -515,7 +612,7 @@ class ConnectionFragment : Fragment() {
     private fun selectedCodec(): String =
         if (chipGroupCodec.checkedChipId == R.id.chipCodecHevc) "hevc" else "h264"
 
-    private fun buildConfig(startStream: Boolean = true): ConnectionConfig {
+    private fun buildConfig(startStream: Boolean = true, forceRelay: Boolean = false): ConnectionConfig {
         val p = activeProfile ?: ConnectionProfile(
             name = "Default",
             hubAddress = "",
@@ -547,11 +644,19 @@ class ConnectionFragment : Fragment() {
             codec = selectedCodec(),
             superScreen = false,
             migrateWindows = false,
-            startStreamOnConnect = startStream
+            startStreamOnConnect = startStream,
+            allowRelay = false,
+            preferRelayOnly = false
         )
     }
 
-    private fun startConnect(startStream: Boolean) {
+    private fun canUsePublicFallback(): Boolean {
+        val p = activeProfile ?: return false
+        val fp = p.hostCertFingerprint.trim().ifEmpty { p.certFingerprint.trim() }
+        return fp.isNotBlank() && p.password.isNotBlank()
+    }
+
+    private fun startConnect(startStream: Boolean, forceRelay: Boolean = false) {
         val p = activeProfile
         val hasAddr = p != null && (p.hubAddress.isNotBlank() || p.directAddress.isNotBlank())
         val hasCert = p != null && (p.certFingerprint.isNotBlank() || p.hostCertFingerprint.isNotBlank())
@@ -561,21 +666,30 @@ class ConnectionFragment : Fragment() {
             return
         }
         val main = requireActivity() as MainActivity
-        val cfg = buildConfig(startStream)
+        val cfg = buildConfig(startStream, forceRelay)
         val cm = main.connectionManager
-        if (cm.connectionState.value == ConnectionState.CONNECTED && !cm.isConnectionStale()) {
+        if (!forceRelay && cm.connectionState.value == ConnectionState.CONNECTED && !cm.isConnectionStale()) {
             if (startStream) {
                 cm.sendStreamEnable(true)
                 main.startStreaming(cfg, p.id)
             } else {
                 cm.sendStreamEnable(false)
-                main.openTerminalTab()
+                main.openTerminalTab(autoFullscreen = true)
             }
             return
         }
         awaitingStreamLaunch = startStream
         awaitingTerminalLaunch = !startStream
-        tvLog.text = if (startStream) "正在连接 ${p.name} 并开启串流..." else "正在仅连接终端 ${p.name}..."
+        connectHandler.removeCallbacks(showRelayFallbackRunnable)
+        if (!forceRelay) {
+            connectHandler.postDelayed(showRelayFallbackRunnable, 3500L)
+        } else {
+            btnFallbackRelayShell.visibility = View.GONE
+        }
+        tvLog.text = when {
+            startStream -> "正在连接 ${p.name} 并开启串流..."
+            else -> "正在连接 ${p.name} 远程终端 Shell（免画面）..."
+        }
         cm.connect(cfg)
     }
 
@@ -586,8 +700,10 @@ class ConnectionFragment : Fragment() {
                 btnDisconnect.isEnabled = true
                 when (state) {
                     ConnectionState.DISCONNECTED -> {
+                        connectHandler.removeCallbacks(showRelayFallbackRunnable)
+                        btnFallbackRelayShell.visibility = if (canUsePublicFallback()) View.VISIBLE else View.GONE
                         btnConnect.text = getString(R.string.btn_connect)
-                        btnDisconnect.text = "仅连接终端（免画面不卡顿）"
+                        btnDisconnect.text = "仅连接终端 Shell（免画面）"
                         tvLog.text = "未连接"
                     }
                     ConnectionState.CONNECTING -> {
@@ -601,6 +717,8 @@ class ConnectionFragment : Fragment() {
                         tvLog.text = "正在进行 TLS 1.3 安全认证..."
                     }
                     ConnectionState.CONNECTED -> {
+                        connectHandler.removeCallbacks(showRelayFallbackRunnable)
+                        btnFallbackRelayShell.visibility = View.GONE
                         val path = main.connectionManager.connectionPath.value
                         btnConnect.text = "进入远程画面"
                         btnDisconnect.text = getString(R.string.btn_disconnect)
@@ -612,15 +730,17 @@ class ConnectionFragment : Fragment() {
                         } else if (awaitingTerminalLaunch) {
                             awaitingTerminalLaunch = false
                             main.connectionManager.sendStreamEnable(false)
-                            main.openTerminalTab()
+                            main.openTerminalTab(autoFullscreen = true)
                         }
                     }
                     ConnectionState.ERROR -> {
+                        connectHandler.removeCallbacks(showRelayFallbackRunnable)
                         awaitingStreamLaunch = false
                         awaitingTerminalLaunch = false
                         btnConnect.text = getString(R.string.btn_connect)
-                        btnDisconnect.text = "仅连接终端（免画面不卡顿）"
+                        btnDisconnect.text = "仅连接终端 Shell（免画面）"
                         tvLog.text = "连接失败: ${main.connectionManager.lastError.value ?: "Unknown"}"
+                        btnFallbackRelayShell.visibility = if (canUsePublicFallback()) View.VISIBLE else View.GONE
                     }
                 }
             }

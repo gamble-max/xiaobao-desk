@@ -18,6 +18,7 @@ import (
 	"github.com/xiaobaodesk/win-host/internal/ipc"
 	"github.com/xiaobaodesk/win-host/internal/p2p"
 	"github.com/xiaobaodesk/win-host/internal/protocol"
+	"github.com/xiaobaodesk/win-host/internal/pubshell"
 	"github.com/xiaobaodesk/win-host/internal/security"
 	"github.com/xiaobaodesk/win-host/internal/session"
 	"github.com/xiaobaodesk/win-host/internal/upnp"
@@ -78,13 +79,26 @@ func main() {
 		return
 	}
 
+	listenPort := 21118
+	if _, pStr, err := net.SplitHostPort(cfg.ListenAddr); err == nil {
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+			listenPort = p
+		}
+	}
+
+	releaseInst, instOK := acquireSingleInstance(listenPort)
+	if !instOK {
+		log.Printf("[xb-host] another instance is already active on port %d; exiting cleanly", listenPort)
+		return
+	}
+	defer releaseInst()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var sup *ipc.Supervisor
 	if !*noMedia && cfg.MediaCorePath != "" {
 		sup = ipc.NewSupervisor(cfg.MediaCorePath)
-		go sup.Run(ctx)
 	}
 
 	tlsCfg := security.NewServerTLSConfig(cert)
@@ -96,26 +110,34 @@ func main() {
 	if hostName == "" {
 		hostName = "Windows PC"
 	}
-	listenPort := 21118
-	if _, pStr, err := net.SplitHostPort(cfg.ListenAddr); err == nil {
-		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
-			listenPort = p
-		}
-	}
 	ln.SetAnnounceInfo(cfg.HostID, hostName, listenPort, fp)
-	upnp.StartAutoMapper(ctx, listenPort)
 
+	var hc *hubclient.Client
 	if !*noHub && cfg.HubAddr != "" {
-		hc := hubclient.New(cfg, fp, func(conn net.Conn, fc *protocol.FrameConn, bind protocol.RelayBindMsg) {
+		hc = hubclient.New(cfg, fp, func(conn net.Conn, fc *protocol.FrameConn, bind protocol.RelayBindMsg) {
 			session.HandleConnection(conn, fc, cfg, sup, ln, "relay:"+bind.SessionID)
 		})
 		hc.SetDirectPunchHandler(tlsCfg, func(conn net.Conn, fc *protocol.FrameConn, remote string) {
 			session.HandleConnection(conn, fc, cfg, sup, ln, "p2p-punch:"+remote)
 		})
-		go hc.Run(ctx)
 	}
 
-	log.Printf("[xb-host] starting (host_id=%s, listen=%s, cert_sha256=%s)", cfg.HostID, cfg.ListenAddr, fp)
+	psMgr := pubshell.NewManager(cfg, fp)
+
+	ln.SetOnReady(func() {
+		if sup != nil {
+			go sup.Run(ctx)
+		}
+		upnp.StartAutoMapper(ctx, listenPort)
+		if hc != nil {
+			go hc.Run(ctx)
+		}
+		if psMgr != nil {
+			go psMgr.Run(ctx)
+		}
+	})
+
+	log.Printf("[xb-host] starting (host_id=%s, listen=%s, enable_terminal=%v, cert_sha256=%s)", cfg.HostID, cfg.ListenAddr, cfg.EnableTerminal, fp)
 	if err := ln.Serve(ctx); err != nil {
 		log.Fatalf("p2p listener failed: %v", err)
 	}

@@ -532,3 +532,105 @@ func TestAuthRateLimitBlocksAfterFiveFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPReflectionAndSamePublicIPPunchSignaling(t *testing.T) {
+	tcpAddr, _, secret, fp, _ := startTestHub(t, nil)
+
+	hostConn := dialPinnedTLS(t, tcpAddr, fp)
+	defer hostConn.Close()
+	hostAuth := authenticateConn(t, hostConn, "host-nat-1", "host", secret, false)
+	if hostAuth["type"] != "auth_ok" {
+		t.Fatalf("host auth failed: %v", hostAuth)
+	}
+	hostObsAddr, _ := hostAuth["observed_addr"].(string)
+	if hostObsAddr == "" || hostObsAddr != hostConn.LocalAddr().String() {
+		t.Fatalf("expected auth_ok.observed_addr=%q, got %v", hostConn.LocalAddr().String(), hostAuth)
+	}
+	if hostAuth["observed_ip"] != "127.0.0.1" {
+		t.Fatalf("expected auth_ok.observed_ip=127.0.0.1, got %v", hostAuth["observed_ip"])
+	}
+
+	if err := proto.WriteCtrl(hostConn, map[string]any{"type": "punch_reflect"}); err != nil {
+		t.Fatalf("write punch_reflect: %v", err)
+	}
+	var reflectResp map[string]any
+	if _, err := proto.ReadCtrl(hostConn, &reflectResp); err != nil {
+		t.Fatalf("read punch_reflect_ok: %v", err)
+	}
+	if reflectResp["type"] != "punch_reflect_ok" || reflectResp["observed_tcp"] != hostObsAddr || reflectResp["observed_ip"] != "127.0.0.1" {
+		t.Fatalf("unexpected punch_reflect_ok: %v", reflectResp)
+	}
+
+	if err := proto.WriteCtrl(hostConn, map[string]any{
+		"type":        "peer_register",
+		"host_id":     "host-nat-1",
+		"cert_sha256": "deadbeef",
+		"endpoints":   []string{"192.168.1.10:21118"},
+	}); err != nil {
+		t.Fatalf("peer_register: %v", err)
+	}
+	var regOK map[string]any
+	if _, err := proto.ReadCtrl(hostConn, &regOK); err != nil {
+		t.Fatalf("read peer_register_ok: %v", err)
+	}
+
+	clientConn := dialPinnedTLS(t, tcpAddr, fp)
+	defer clientConn.Close()
+	clientAuth := authenticateConn(t, clientConn, "client-nat-1", "client", secret, false)
+	if clientAuth["type"] != "auth_ok" {
+		t.Fatalf("client auth failed: %v", clientAuth)
+	}
+	clientObsAddr, _ := clientAuth["observed_addr"].(string)
+	if clientObsAddr != clientConn.LocalAddr().String() {
+		t.Fatalf("expected client observed_addr=%q, got %v", clientConn.LocalAddr().String(), clientAuth)
+	}
+
+	if err := proto.WriteCtrl(clientConn, map[string]any{
+		"type":    "peer_query",
+		"host_id": "host-nat-1",
+	}); err != nil {
+		t.Fatalf("peer_query: %v", err)
+	}
+	var qResp map[string]any
+	if _, err := proto.ReadCtrl(clientConn, &qResp); err != nil {
+		t.Fatalf("read peer_endpoints: %v", err)
+	}
+	if qResp["same_public_ip"] != true || qResp["client_observed_tcp"] != clientObsAddr {
+		t.Fatalf("expected same_public_ip=true and client_observed_tcp=%q, got %v", clientObsAddr, qResp)
+	}
+
+	if err := proto.WriteCtrl(clientConn, map[string]any{
+		"type":      "punch_offer",
+		"punch_id":  "punch-same-ip-1",
+		"host_id":   "host-nat-1",
+		"endpoints": []string{"192.168.1.20:40000"},
+	}); err != nil {
+		t.Fatalf("punch_offer: %v", err)
+	}
+
+	var hostOffer map[string]any
+	if _, err := proto.ReadCtrl(hostConn, &hostOffer); err != nil {
+		t.Fatalf("host read punch_offer: %v", err)
+	}
+	if hostOffer["type"] != "punch_offer" || hostOffer["same_public_ip"] != true || hostOffer["client_observed_tcp"] != clientObsAddr {
+		t.Fatalf("unexpected punch_offer forwarded to host: %v", hostOffer)
+	}
+
+	if err := proto.WriteCtrl(hostConn, map[string]any{
+		"type":        "punch_answer",
+		"punch_id":    "punch-same-ip-1",
+		"host_id":     "host-nat-1",
+		"cert_sha256": "deadbeef",
+		"endpoints":   []string{"192.168.1.10:50000"},
+	}); err != nil {
+		t.Fatalf("host write punch_answer: %v", err)
+	}
+
+	var clientAnswer map[string]any
+	if _, err := proto.ReadCtrl(clientConn, &clientAnswer); err != nil {
+		t.Fatalf("client read punch_answer: %v", err)
+	}
+	if clientAnswer["type"] != "punch_answer" || clientAnswer["same_public_ip"] != true || clientAnswer["host_observed_tcp"] != hostObsAddr {
+		t.Fatalf("unexpected punch_answer forwarded to client: %v", clientAnswer)
+	}
+}

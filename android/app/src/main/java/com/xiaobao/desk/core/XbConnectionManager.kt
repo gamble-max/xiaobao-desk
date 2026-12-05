@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -38,8 +39,12 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.StandardProtocolFamily
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -49,6 +54,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
@@ -156,6 +162,8 @@ class XbConnectionManager(context: Context) {
     @Volatile
     private var manualDisconnect = true
     @Volatile
+    private var streamEnabledActive = true
+    @Volatile
     private var lastFrameRxElapsedMs = 0L
     @Volatile
     private var latestRttMs = 0L
@@ -171,30 +179,47 @@ class XbConnectionManager(context: Context) {
 
     private val pendingMovePayload = AtomicReference<ByteArray?>(null)
     private val moveFlushScheduled = AtomicBoolean(false)
-    private val pendingRelDx = java.util.concurrent.atomic.AtomicInteger(0)
-    private val pendingRelDy = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingRelDx = AtomicInteger(0)
+    private val pendingRelDy = AtomicInteger(0)
     private val relFlushScheduled = AtomicBoolean(false)
 
     @Volatile
     private var udpFastActive = false
-    private var udpSocket: DatagramSocket? = null
+    @Volatile
+    private var udpChannel: DatagramChannel? = null
     private var udpTargetAddr: InetAddress? = null
     private var udpTargetPort: Int = 0
+    @Volatile
+    private var udpTargetSockAddr: InetSocketAddress? = null
     private var udpSidBytes: ByteArray? = null
     private var udpKeySpec: SecretKeySpec? = null
     private val udpSeq = AtomicLong(0L)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val udpScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private var udpCipher: Cipher? = null
+    private val udpHeaderBuf = ByteArray(20)
+    private val udpNonceBuf = ByteArray(12)
+    private val udpPendingMove = AtomicReference<ByteArray?>(null)
+    private val udpMoveScheduled = AtomicBoolean(false)
+    private val udpPendingRelDx = AtomicInteger(0)
+    private val udpPendingRelDy = AtomicInteger(0)
+    private val udpRelScheduled = AtomicBoolean(false)
+
+    fun getCurrentConfig(): ConnectionConfig? = currentConfig
+
+    fun isTerminalOnlySession(): Boolean = !streamEnabledActive || currentConfig?.startStreamOnConnect == false
 
     fun isConnectionStale(): Boolean {
         if (_connectionState.value != ConnectionState.CONNECTED) return true
-        return SystemClock.elapsedRealtime() - lastFrameRxElapsedMs > 2500L
+        val staleMs = if (isTerminalOnlySession()) 12000L else 2500L
+        return SystemClock.elapsedRealtime() - lastFrameRxElapsedMs > staleMs
     }
 
     fun connect(config: ConnectionConfig) {
         disconnect()
         val gen = connectGeneration.incrementAndGet()
         manualDisconnect = false
+        streamEnabledActive = config.startStreamOnConnect
         currentConfig = config
         _lastError.value = null
         _connectionPath.value = ConnectionPath.NONE
@@ -216,13 +241,14 @@ class XbConnectionManager(context: Context) {
         connectJob = scope.launch {
             var attempt = 0
             while (!manualDisconnect && isActive && connectGeneration.get() == gen) {
+                val activeCfg = currentConfig ?: config
                 try {
-                    establishSession(config)
+                    establishSession(activeCfg)
                     DiagnosticLog.i(tag, "establishSession returned cleanly (attempt=$attempt)")
                     if (manualDisconnect || connectGeneration.get() != gen) break
                 } catch (e: Exception) {
                     if (manualDisconnect || connectGeneration.get() != gen) break
-                    val friendlyErr = diagnoseConnectionFailure(config, e)
+                    val friendlyErr = diagnoseConnectionFailure(activeCfg, e)
                     DiagnosticLog.w(tag, "Session ended/failed (attempt=$attempt) | hint=$friendlyErr", e)
                     _lastError.value = friendlyErr
                 } finally {
@@ -232,7 +258,7 @@ class XbConnectionManager(context: Context) {
                 }
 
                 if (manualDisconnect || !isActive || connectGeneration.get() != gen) break
-                val maxAttempts = if (isDeterministicUnreachableLan(config)) 1 else 12
+                val maxAttempts = if (isDeterministicUnreachableLan(activeCfg)) 1 else 12
                 attempt++
                 if (attempt > maxAttempts) {
                     DiagnosticLog.e(tag, "Max reconnect attempts reached (attempt=$attempt, max=$maxAttempts), giving up")
@@ -612,16 +638,25 @@ class XbConnectionManager(context: Context) {
 
     private fun closeUdpFastPath() {
         udpFastActive = false
-        val ds = udpSocket
-        udpSocket = null
+        val ch = udpChannel
+        udpChannel = null
         udpTargetAddr = null
         udpTargetPort = 0
+        udpTargetSockAddr = null
         udpSidBytes = null
         udpKeySpec = null
         udpSeq.set(0L)
-        if (ds != null) {
+        udpPendingMove.set(null)
+        udpMoveScheduled.set(false)
+        udpPendingRelDx.set(0)
+        udpPendingRelDy.set(0)
+        udpRelScheduled.set(false)
+        udpScope.launch {
+            udpCipher = null
+        }
+        if (ch != null) {
             try {
-                ds.close()
+                ch.close()
             } catch (_: Exception) {
             }
         }
@@ -670,8 +705,49 @@ class XbConnectionManager(context: Context) {
     }
 
     private fun establishSession(config: ConnectionConfig) {
-        val directCandidates = expandDirectCandidates(config.directHostOverride, config.directPort)
-        DiagnosticLog.i(tag, "establishSession directCandidates=${directCandidates.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }}")
+        val effectiveAllowRelay = config.allowRelay
+        val hostAuthMode = if (!config.startStreamOnConnect) "terminal" else ""
+        val directCandidates = if (config.preferRelayOnly) emptyList() else expandDirectCandidates(config.directHostOverride, config.directPort)
+        DiagnosticLog.i(tag, "establishSession directCandidates=${directCandidates.joinToString { "${it.first}:${it.second}" }.ifEmpty { "(none)" }} preferRelay=${config.preferRelayOnly}")
+
+        // 0. Fast-path forced TLS Relay when requested for weak/restricted networks
+        if (config.preferRelayOnly && config.hubHost.isNotBlank()) {
+            val hubAuthSecret = config.hubSecret.ifEmpty { config.password }
+            var relaySock: SSLSocket? = null
+            try {
+                relaySock = openPinnedTlsSocket(config.hubHost, config.hubPort, config.hubCertSha256, 8000)
+                relaySock.soTimeout = 15000
+                val relayIn = DataInputStream(BufferedInputStream(relaySock.inputStream, 64 * 1024))
+                val relayOut = BufferedOutputStream(relaySock.outputStream, 64 * 1024)
+                _connectionState.value = ConnectionState.AUTHENTICATING
+                performAuthHandshake(relayIn, relayOut, hubAuthSecret, config.totpCode)
+                val bindPayload = JSONObject().apply {
+                    put("type", "relay_bind")
+                    put("host_id", config.hostId)
+                }.toString().toByteArray(Charsets.UTF_8)
+                Protocol.writeFrame(relayOut, Protocol.CHANNEL_CTRL, bindPayload)
+                while (true) {
+                    val (ch, payload) = Protocol.readFrame(relayIn)
+                    if (ch == Protocol.CHANNEL_CTRL) {
+                        val obj = JSONObject(String(payload, Charsets.UTF_8))
+                        when (obj.optString("type")) {
+                            "relay_ready" -> break
+                            "relay_err", "auth_err", "error" ->
+                                throw IllegalStateException(obj.optString("reason", obj.optString("error", "Relay failed")))
+                        }
+                    }
+                }
+                performAuthHandshake(relayIn, relayOut, config.password, config.totpCode, mode = hostAuthMode)
+                attachAndRunReader(relaySock, relayIn, relayOut, ConnectionPath.RELAY_HUB, config)
+                return
+            } catch (e: Exception) {
+                try {
+                    relaySock?.close()
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        }
 
         // 1. Serverless Direct Mode (LAN / IPv6 / DDNS) when Hub is blank
         if (config.hubHost.isBlank()) {
@@ -699,7 +775,15 @@ class XbConnectionManager(context: Context) {
         var resolvedHostId = config.hostId
         var resolvedHostCertSha = config.hostCertSha256
         val physNet = findBestPhysicalNetwork()
-        val punchSetup = discoverClientPunchSetup(physNet, config.hubHost, config.hubPort)
+        val hubAuthSecret = config.hubSecret.ifEmpty { config.password }
+        val punchSetup = discoverClientPunchSetup(
+            physNet = physNet,
+            hubHost = config.hubHost,
+            hubPort = config.hubPort,
+            hubCertSha256 = config.hubCertSha256,
+            hubAuthSecret = hubAuthSecret,
+            totpCode = config.totpCode
+        )
         DiagnosticLog.i(
             tag,
             "Hub mode physNet=${physNet?.networkHandle ?: "none"} localPunchEps=${punchSetup.endpoints.joinToString().ifEmpty { "(none)" }}"
@@ -713,7 +797,6 @@ class XbConnectionManager(context: Context) {
             DiagnosticLog.i(tag, "Hub TLS connected to ${hubSocket.remoteSocketAddress}")
 
             _connectionState.value = ConnectionState.AUTHENTICATING
-            val hubAuthSecret = config.hubSecret.ifEmpty { config.password }
             performAuthHandshake(hubIn, hubOut, hubAuthSecret, config.totpCode)
             DiagnosticLog.i(tag, "Hub auth_ok")
 
@@ -758,6 +841,20 @@ class XbConnectionManager(context: Context) {
                                 punchTargets.add(ep)
                             }
                         }
+                        val hostObsTcp = obj.optString("host_observed_tcp", "").trim()
+                        if (hostObsTcp.isNotEmpty()) {
+                            parseHostPort(hostObsTcp, config.directPort)?.let { ep ->
+                                candidates.add(ep)
+                                punchTargets.add(ep)
+                            }
+                        }
+                        val samePubIp = obj.optBoolean("same_public_ip", false)
+                        if (samePubIp) {
+                            val pubEp = parseHostPort(hostObsTcp.ifEmpty { obsTcp }, config.directPort)
+                            if (pubEp != null && pubEp.second in 1..65534) {
+                                punchTargets.add(pubEp.first to (pubEp.second + 1))
+                            }
+                        }
                         val obsUdp = obj.optString("observed_udp", "").trim()
                         if (obsUdp.isNotEmpty()) {
                             parseHostPort(obsUdp, config.directPort)?.let { ep ->
@@ -766,7 +863,7 @@ class XbConnectionManager(context: Context) {
                         }
                         DiagnosticLog.i(
                             tag,
-                            "peer_endpoints found=${obj.optBoolean("found", false)} hostId=$resolvedHostId eps=${arr.length()} obsTcp=$obsTcp obsUdp=$obsUdp"
+                            "peer_endpoints found=${obj.optBoolean("found", false)} hostId=$resolvedHostId eps=${arr.length()} obsTcp=$obsTcp hostObsTcp=$hostObsTcp samePubIp=$samePubIp obsUdp=$obsUdp"
                         )
                     }
                     "punch_answer" -> {
@@ -782,6 +879,20 @@ class XbConnectionManager(context: Context) {
                                 parseHostPort(arr.optString(i), config.directPort)?.let { ep ->
                                     punchTargets.add(ep)
                                     candidates.add(ep)
+                                }
+                            }
+                            val hostObsTcp = obj.optString("host_observed_tcp", "").trim()
+                            if (hostObsTcp.isNotEmpty()) {
+                                parseHostPort(hostObsTcp, config.directPort)?.let { ep ->
+                                    candidates.add(ep)
+                                    punchTargets.add(ep)
+                                }
+                            }
+                            if (obj.optBoolean("same_public_ip", false) && hostObsTcp.isNotEmpty()) {
+                                parseHostPort(hostObsTcp, config.directPort)?.let { ep ->
+                                    if (ep.second in 1..65534) {
+                                        punchTargets.add(ep.first to (ep.second + 1))
+                                    }
                                 }
                             }
                         }
@@ -839,7 +950,7 @@ class XbConnectionManager(context: Context) {
             return
         }
 
-        if (!config.allowRelay) {
+        if (!effectiveAllowRelay) {
             DiagnosticLog.w(tag, "All P2P/punch candidates failed and allowRelay=false; aborting before relay")
             try {
                 hubSocket.close()
@@ -851,6 +962,7 @@ class XbConnectionManager(context: Context) {
         DiagnosticLog.i(tag, "P2P failed, attempting relay_bind hostId=$resolvedHostId")
 
         // Fallback to authenticated xb-hub TLS relay
+        hubSocket.soTimeout = 15000
         val bindPayload = JSONObject().apply {
             put("type", "relay_bind")
             put("host_id", resolvedHostId)
@@ -863,12 +975,13 @@ class XbConnectionManager(context: Context) {
                 val obj = JSONObject(String(payload, Charsets.UTF_8))
                 when (obj.optString("type")) {
                     "relay_ready" -> break
-                    "auth_err", "error" -> throw IllegalStateException(obj.optString("reason", obj.optString("error", "Relay failed")))
+                    "relay_err", "auth_err", "error" ->
+                        throw IllegalStateException(obj.optString("reason", obj.optString("error", "Relay failed")))
                 }
             }
         }
 
-        performAuthHandshake(hubIn, hubOut, config.password, config.totpCode)
+        performAuthHandshake(hubIn, hubOut, config.password, config.totpCode, mode = hostAuthMode)
         attachAndRunReader(hubSocket, hubIn, hubOut, ConnectionPath.RELAY_HUB, config)
     }
 
@@ -886,11 +999,17 @@ class XbConnectionManager(context: Context) {
         val revPort6: Int,
         val localIp4: InetAddress?,
         val simPort4: Int,
+        val revServer4: ServerSocket?,
+        val revPort4: Int,
         val endpoints: List<String>
     ) {
         fun close() {
             try {
                 revServer6?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                revServer4?.close()
             } catch (_: Exception) {
             }
         }
@@ -906,7 +1025,14 @@ class XbConnectionManager(context: Context) {
         return (b0 and 0xE0) == 0x20
     }
 
-    private fun discoverClientPunchSetup(physNet: Network?, hubHost: String, hubPort: Int): ClientPunchSetup {
+    private fun discoverClientPunchSetup(
+        physNet: Network?,
+        hubHost: String,
+        hubPort: Int,
+        hubCertSha256: String,
+        hubAuthSecret: String,
+        totpCode: String
+    ): ClientPunchSetup {
         var chosenIp6: InetAddress? = null
         var chosenIp4: InetAddress? = null
         val cm = connectivityManager
@@ -971,6 +1097,8 @@ class XbConnectionManager(context: Context) {
         }
 
         var simPort4 = 0
+        var revServer4: ServerSocket? = null
+        var revPort4 = 0
         val ip4Str = chosenIp4?.hostAddress
         if (chosenIp4 != null && !ip4Str.isNullOrBlank()) {
             runCatching {
@@ -984,6 +1112,33 @@ class XbConnectionManager(context: Context) {
             if (simPort4 > 0) {
                 eps.add("$ip4Str:$simPort4")
             }
+
+            runCatching {
+                val ss4 = ServerSocket()
+                ss4.reuseAddress = true
+                ss4.soTimeout = 2800
+                ss4.bind(InetSocketAddress(chosenIp4, 0))
+                revServer4 = ss4
+                revPort4 = ss4.localPort
+            }
+            if (revPort4 > 0 && revPort4 != simPort4) {
+                eps.add("$ip4Str:$revPort4")
+            }
+        }
+
+        // TCP punch reflection to discover external IPv4/TCP mapping for same-public-IP NAT traversal
+        val reflectedTcp = reflectTcpPunchEndpoint(
+            physNet = physNet,
+            chosenIp4 = chosenIp4,
+            simPort4 = simPort4,
+            hubHost = hubHost,
+            hubPort = hubPort,
+            hubCertSha256 = hubCertSha256,
+            hubAuthSecret = hubAuthSecret,
+            totpCode = totpCode
+        )
+        if (!reflectedTcp.isNullOrBlank() && !eps.contains(reflectedTcp)) {
+            eps.add(reflectedTcp)
         }
 
         // UDP :21116 STUN-style reflection to discover external IPv4/UDP mapping
@@ -1022,7 +1177,66 @@ class XbConnectionManager(context: Context) {
             }
         }
 
-        return ClientPunchSetup(chosenIp6, simPort6, revServer6, revPort6, chosenIp4, simPort4, eps)
+        return ClientPunchSetup(chosenIp6, simPort6, revServer6, revPort6, chosenIp4, simPort4, revServer4, revPort4, eps)
+    }
+
+    private fun reflectTcpPunchEndpoint(
+        physNet: Network?,
+        chosenIp4: InetAddress?,
+        simPort4: Int,
+        hubHost: String,
+        hubPort: Int,
+        hubCertSha256: String,
+        hubAuthSecret: String,
+        totpCode: String
+    ): String? {
+        if (chosenIp4 == null || simPort4 <= 0 || hubHost.isBlank() || hubPort !in 1..65535 || hubCertSha256.isBlank()) {
+            return null
+        }
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            val hubAddr = resolveHostAddresses(hubHost, physNet).firstOrNull { it is Inet4Address } ?: return null
+            val physCaps = physNet?.let { runCatching { connectivityManager?.getNetworkCapabilities(it) }.getOrNull() }
+            val isCellOnly = physCaps != null &&
+                physCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            if (isCellOnly && isPrivateLanIpv4(hubAddr)) return null
+
+            raw = Socket()
+            raw.reuseAddress = true
+            physNet?.bindSocket(raw)
+            raw.bind(InetSocketAddress(chosenIp4, simPort4))
+            raw.connect(InetSocketAddress(hubAddr, hubPort), 850)
+            raw.soTimeout = 850
+            ssl = wrapPinnedTlsClient(raw, hubHost, hubPort, hubCertSha256)
+            ssl.soTimeout = 850
+            val inp = DataInputStream(BufferedInputStream(ssl.inputStream, 16 * 1024))
+            val out = BufferedOutputStream(ssl.outputStream, 16 * 1024)
+            val authOk = performAuthHandshake(inp, out, hubAuthSecret, totpCode)
+            var observed = authOk.optString("observed_addr", "").trim()
+            if (observed.isEmpty()) {
+                val reflectReq = JSONObject().apply { put("type", "punch_reflect") }
+                    .toString().toByteArray(Charsets.UTF_8)
+                Protocol.writeFrame(out, Protocol.CHANNEL_CTRL, reflectReq)
+                val (ch, payload) = Protocol.readFrame(inp)
+                if (ch == Protocol.CHANNEL_CTRL) {
+                    val obj = JSONObject(String(payload, Charsets.UTF_8))
+                    if (obj.optString("type") == "punch_reflect") {
+                        observed = obj.optString("observed_addr", "").trim()
+                    }
+                }
+            }
+            observed.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                ssl?.close() ?: raw?.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun raceDirectAndPunchedEndpoints(
@@ -1042,7 +1256,8 @@ class XbConnectionManager(context: Context) {
         val workerCount = candidates.size +
             (if (punchSetup.localIp6 != null && punchSetup.simPort6 > 0) v6PunchTargets.size else 0) +
             (if (punchSetup.localIp4 != null && punchSetup.simPort4 > 0) v4PunchTargets.size else 0) +
-            (if (punchSetup.revServer6 != null) 1 else 0)
+            (if (punchSetup.revServer6 != null) 1 else 0) +
+            (if (punchSetup.revServer4 != null) 1 else 0)
         if (workerCount == 0) return null
 
         val winner = AtomicReference<DirectWinner?>(null)
@@ -1064,7 +1279,8 @@ class XbConnectionManager(context: Context) {
                     claimed = true
                     val inp = DataInputStream(BufferedInputStream(sock.inputStream, 64 * 1024))
                     val out = BufferedOutputStream(sock.outputStream, 64 * 1024)
-                    performAuthHandshake(inp, out, config.password, config.totpCode)
+                    val authMode = if (!config.startStreamOnConnect) "terminal" else ""
+                    performAuthHandshake(inp, out, config.password, config.totpCode, mode = authMode)
                     val isIpv6 = sock.inetAddress is Inet6Address
                     val path = if (isIpv6) ConnectionPath.DIRECT_IPV6 else ConnectionPath.DIRECT_LAN
                     val candidate = DirectWinner(sock, inp, out, path)
@@ -1239,6 +1455,47 @@ class XbConnectionManager(context: Context) {
             }.start()
         }
 
+        // 3b. Passive IPv4 reverse-accept worker (catches PC outbound SYN -> Phone ServerSocket)
+        val revServer4 = punchSetup.revServer4
+        if (revServer4 != null) {
+            Thread {
+                var raw: Socket? = null
+                var ssl: SSLSocket? = null
+                var claimed = false
+                try {
+                    val acceptedRaw = revServer4.accept()
+                    raw = acceptedRaw
+                    val pinnedSsl = wrapPinnedTlsClient(acceptedRaw, "xb-host", punchSetup.revPort4, hostCertSha256)
+                    ssl = pinnedSsl
+                    if (!authClaimed.compareAndSet(false, true)) {
+                        pinnedSsl.close()
+                        return@Thread
+                    }
+                    claimed = true
+                    val inp = DataInputStream(BufferedInputStream(pinnedSsl.inputStream, 64 * 1024))
+                    val out = BufferedOutputStream(pinnedSsl.outputStream, 64 * 1024)
+                    performAuthHandshake(inp, out, config.password, config.totpCode)
+                    val candidate = DirectWinner(pinnedSsl, inp, out, ConnectionPath.DIRECT_LAN)
+                    if (winner.compareAndSet(null, candidate)) {
+                        Log.i(tag, "Reverse TCPv4 direct accept succeeded from ${acceptedRaw.remoteSocketAddress}")
+                        doneLatch.countDown()
+                    } else {
+                        pinnedSsl.close()
+                    }
+                } catch (_: Exception) {
+                    if (claimed) authClaimed.set(false)
+                    try {
+                        ssl?.close() ?: raw?.close()
+                    } catch (_: Exception) {
+                    }
+                } finally {
+                    if (remaining.decrementAndGet() <= 0) {
+                        doneLatch.countDown()
+                    }
+                }
+            }.start()
+        }
+
         doneLatch.await(2500L, TimeUnit.MILLISECONDS)
         return winner.get()
     }
@@ -1267,7 +1524,8 @@ class XbConnectionManager(context: Context) {
                     claimed = true
                     val inp = DataInputStream(BufferedInputStream(sock.inputStream, 64 * 1024))
                     val out = BufferedOutputStream(sock.outputStream, 64 * 1024)
-                    performAuthHandshake(inp, out, config.password, config.totpCode)
+                    val authMode = if (!config.startStreamOnConnect) "terminal" else ""
+                    performAuthHandshake(inp, out, config.password, config.totpCode, mode = authMode)
                     val isIpv6 = sock.inetAddress is Inet6Address
                     val path = if (isIpv6) ConnectionPath.DIRECT_IPV6 else ConnectionPath.DIRECT_LAN
                     val candidate = DirectWinner(sock, inp, out, path)
@@ -1312,6 +1570,8 @@ class XbConnectionManager(context: Context) {
         }
         lastFrameRxElapsedMs = SystemClock.elapsedRealtime()
         val isRelay = path == ConnectionPath.RELAY_HUB
+        val isTermOnly = !config.startStreamOnConnect
+        runCatching { socket.soTimeout = if (isTermOnly) 28000 else 8000 }
         val effectiveFps = if (isRelay) minOf(config.fps, 60) else config.fps.coerceIn(30, 200)
         var abrBitrateKbps = if (isRelay) minOf(config.bitrateKbps, 3500) else config.bitrateKbps
         currentAbrBitrateKbps = abrBitrateKbps
@@ -1329,14 +1589,16 @@ class XbConnectionManager(context: Context) {
 
         val keepaliveJob = scope.launch {
             while (!manualDisconnect && _connectionState.value == ConnectionState.CONNECTED && isActive) {
-                delay(1000L)
+                val termMode = !streamEnabledActive
+                delay(if (termMode) 3000L else 1000L)
                 if (manualDisconnect || _connectionState.value != ConnectionState.CONNECTED) break
                 sendCtrl(JSONObject().apply {
                     put("type", "ping")
                     put("ts", SystemClock.elapsedRealtime())
                 })
-                if (SystemClock.elapsedRealtime() - lastFrameRxElapsedMs > 4500L) {
-                    Log.w(tag, "Keepalive timeout (>4500ms without RX), closing stale socket")
+                val curStaleMs = if (termMode || !streamEnabledActive) 24000L else 4500L
+                if (SystemClock.elapsedRealtime() - lastFrameRxElapsedMs > curStaleMs) {
+                    Log.w(tag, "Keepalive timeout (>${curStaleMs}ms without RX), closing stale socket")
                     closeActiveSocket()
                     break
                 }
@@ -1349,6 +1611,7 @@ class XbConnectionManager(context: Context) {
                 val minBitrate = 1500
                 while (!manualDisconnect && _connectionState.value == ConnectionState.CONNECTED && isActive) {
                     delay(5000L)
+                    if (!streamEnabledActive) continue
                     val rtt = latestRttMs
                     val baseRtt = minRttMs
                     if (rtt <= 0L || baseRtt <= 0L) continue
@@ -1358,14 +1621,14 @@ class XbConnectionManager(context: Context) {
                         if (nextBitrate != abrBitrateKbps) {
                             abrBitrateKbps = nextBitrate
                             currentAbrBitrateKbps = abrBitrateKbps
-                            setEncoder(0, 0, effectiveFps, abrBitrateKbps, config.codec)
+                            setEncoder(-1, -1, effectiveFps, abrBitrateKbps, config.codec)
                         }
                     } else if (rtt <= baseRtt + 20L && abrBitrateKbps < maxBitrate) {
                         val nextBitrate = (abrBitrateKbps * 115 / 100).coerceAtMost(maxBitrate)
                         if (nextBitrate != abrBitrateKbps) {
                             abrBitrateKbps = nextBitrate
                             currentAbrBitrateKbps = abrBitrateKbps
-                            setEncoder(0, 0, effectiveFps, abrBitrateKbps, config.codec)
+                            setEncoder(-1, -1, effectiveFps, abrBitrateKbps, config.codec)
                         }
                     }
                 }
@@ -1579,8 +1842,9 @@ class XbConnectionManager(context: Context) {
         inp: DataInputStream,
         out: OutputStream,
         password: String,
-        totpCode: String
-    ) {
+        totpCode: String,
+        mode: String = ""
+    ): JSONObject {
         val hello = JSONObject().apply {
             put("type", "hello")
             put("device_id", deviceId)
@@ -1601,13 +1865,16 @@ class XbConnectionManager(context: Context) {
                         put("device_id", deviceId)
                         put("role", "client")
                         put("hmac", hmac)
+                        if (mode.isNotEmpty()) {
+                            put("mode", mode)
+                        }
                         if (totpCode.isNotBlank()) {
                             put("totp", totpCode.trim())
                         }
                     }.toString().toByteArray(Charsets.UTF_8)
                     Protocol.writeFrame(out, Protocol.CHANNEL_CTRL, auth)
                 }
-                "auth_ok" -> return
+                "auth_ok" -> return obj
                 "auth_err" -> throw IllegalStateException(obj.optString("reason", "Authentication failed"))
             }
         }
@@ -1798,8 +2065,12 @@ class XbConnectionManager(context: Context) {
                         if (pendingMove != null) {
                             Protocol.writeFrame(out, Protocol.CHANNEL_INPUT, pendingMove)
                         }
-                        val relDx = pendingRelDx.getAndSet(0)
-                        val relDy = pendingRelDy.getAndSet(0)
+                        val udpMove = udpPendingMove.getAndSet(null)
+                        if (udpMove != null) {
+                            Protocol.writeFrame(out, Protocol.CHANNEL_INPUT, udpMove)
+                        }
+                        val relDx = pendingRelDx.getAndSet(0) + udpPendingRelDx.getAndSet(0)
+                        val relDy = pendingRelDy.getAndSet(0) + udpPendingRelDy.getAndSet(0)
                         if (relDx != 0 || relDy != 0) {
                             val relBytes = JSONObject().apply {
                                 put("type", "mouse_rel")
@@ -1848,9 +2119,11 @@ class XbConnectionManager(context: Context) {
         sid: ByteArray,
         key: SecretKeySpec,
         seq: Long,
-        payload: ByteArray
+        payload: ByteArray,
+        cipher: Cipher = Cipher.getInstance("AES/GCM/NoPadding"),
+        header: ByteArray = ByteArray(20),
+        nonce: ByteArray = ByteArray(12)
     ): ByteArray {
-        val header = ByteArray(20)
         header[0] = 'X'.code.toByte()
         header[1] = 'B'.code.toByte()
         header[2] = 'U'.code.toByte()
@@ -1858,10 +2131,9 @@ class XbConnectionManager(context: Context) {
         System.arraycopy(sid, 0, header, 4, 8)
         ByteBuffer.wrap(header, 12, 8).order(ByteOrder.BIG_ENDIAN).putLong(seq)
 
-        val nonce = ByteArray(12)
+        nonce.fill(0, 0, 4)
         System.arraycopy(header, 12, nonce, 4, 8)
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
         cipher.updateAAD(header)
         val ct = cipher.doFinal(payload)
@@ -1878,11 +2150,17 @@ class XbConnectionManager(context: Context) {
             val sid = hexToBytes(sidHex)
             val key = hexToBytes(keyHex)
             if (sid.size != 8 || key.size != 32) return
-            val localMatch = findLocalSubnetInterfaceAddress(addr)
-            val ds = if (localMatch != null && isHotspotOrTetherInterface(localMatch.first)) {
-                DatagramSocket(InetSocketAddress(localMatch.second, 0))
+            val ch = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                DatagramChannel.open(
+                    if (addr is Inet4Address) StandardProtocolFamily.INET else StandardProtocolFamily.INET6
+                )
             } else {
-                val s = DatagramSocket()
+                DatagramChannel.open()
+            }
+            val localMatch = findLocalSubnetInterfaceAddress(addr)
+            if (localMatch != null && isHotspotOrTetherInterface(localMatch.first)) {
+                ch.bind(InetSocketAddress(localMatch.second, 0))
+            } else {
                 val physNet = findBestPhysicalNetwork()
                 val physCaps = physNet?.let { runCatching { connectivityManager?.getNetworkCapabilities(it) }.getOrNull() }
                 val isCellOnly = physCaps != null &&
@@ -1890,14 +2168,17 @@ class XbConnectionManager(context: Context) {
                     !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     !physCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
                 if (physNet != null && !(isCellOnly && isPrivateLanIpv4(addr))) {
-                    runCatching { physNet.bindSocket(s) }
+                    runCatching { physNet.bindSocket(ch.socket()) }
                 }
-                s
+                ch.bind(null)
             }
+            ch.configureBlocking(false)
+            val targetSockAddr = InetSocketAddress(addr, port)
             val keySpec = SecretKeySpec(key, "AES")
-            udpSocket = ds
+            udpChannel = ch
             udpTargetAddr = addr
             udpTargetPort = port
+            udpTargetSockAddr = targetSockAddr
             udpSidBytes = sid
             udpKeySpec = keySpec
             udpSeq.set(0L)
@@ -1905,27 +2186,41 @@ class XbConnectionManager(context: Context) {
 
             scope.launch {
                 var verified = false
+                var selector: Selector? = null
                 try {
-                    ds.soTimeout = 250
+                    val probeCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    val probeHeader = ByteArray(20)
+                    val probeNonce = ByteArray(12)
                     val probePayload = """{"type":"udp_probe"}""".toByteArray(Charsets.UTF_8)
-                    val rxBuf = ByteArray(64)
-                    val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+                    val rxBuf = ByteBuffer.allocate(64)
+                    selector = Selector.open()
+                    ch.register(selector, SelectionKey.OP_READ)
+
                     for (attempt in 1..3) {
-                        if (udpSocket !== ds) return@launch
+                        if (udpChannel !== ch) return@launch
                         val seq = udpSeq.incrementAndGet()
-                        val pkt = buildUdpPacket(sid, keySpec, seq, probePayload)
-                        ds.send(DatagramPacket(pkt, pkt.size, addr, port))
-                        try {
-                            ds.receive(rxPkt)
-                            if (rxPkt.length >= 20 &&
-                                rxBuf[0] == 'X'.code.toByte() &&
-                                rxBuf[1] == 'B'.code.toByte() &&
-                                rxBuf[2] == 'U'.code.toByte() &&
-                                rxBuf[3] == 'A'.code.toByte()
+                        val pkt = buildUdpPacket(sid, keySpec, seq, probePayload, probeCipher, probeHeader, probeNonce)
+                        ch.send(ByteBuffer.wrap(pkt), targetSockAddr)
+
+                        val deadlineMs = SystemClock.elapsedRealtime() + 250L
+                        while (udpChannel === ch) {
+                            val remMs = deadlineMs - SystemClock.elapsedRealtime()
+                            if (remMs <= 0L) break
+                            val ready = selector.select(remMs)
+                            if (ready <= 0) continue
+                            selector.selectedKeys().clear()
+                            rxBuf.clear()
+                            ch.receive(rxBuf) ?: continue
+                            rxBuf.flip()
+                            if (rxBuf.remaining() >= 20 &&
+                                rxBuf.get(0) == 'X'.code.toByte() &&
+                                rxBuf.get(1) == 'B'.code.toByte() &&
+                                rxBuf.get(2) == 'U'.code.toByte() &&
+                                rxBuf.get(3) == 'A'.code.toByte()
                             ) {
                                 var sidMatch = true
                                 for (i in 0 until 8) {
-                                    if (rxBuf[4 + i] != sid[i]) {
+                                    if (rxBuf.get(4 + i) != sid[i]) {
                                         sidMatch = false
                                         break
                                     }
@@ -1935,15 +2230,20 @@ class XbConnectionManager(context: Context) {
                                     break
                                 }
                             }
-                        } catch (_: Exception) {
                         }
+                        if (verified) break
                     }
                 } catch (_: Exception) {
+                } finally {
+                    try {
+                        selector?.close()
+                    } catch (_: Exception) {
+                    }
                 }
-                if (verified && udpSocket === ds) {
+                if (verified && udpChannel === ch) {
                     udpFastActive = true
                     DiagnosticLog.i(tag, "UDP fast-path verified & active -> ${addr.hostAddress}:$port")
-                } else if (udpSocket === ds) {
+                } else if (udpChannel === ch) {
                     DiagnosticLog.i(tag, "UDP fast-path probe timed out for ${addr.hostAddress}:$port; keeping TCP_NODELAY input")
                     closeUdpFastPath()
                 }
@@ -1953,25 +2253,56 @@ class XbConnectionManager(context: Context) {
         }
     }
 
-    private fun sendUdpFastInput(payload: ByteArray): Boolean {
-        if (!udpFastActive) return false
-        val sock = udpSocket ?: return false
-        val addr = udpTargetAddr ?: return false
-        val port = udpTargetPort
-        val sid = udpSidBytes ?: return false
-        val key = udpKeySpec ?: return false
-        if (port !in 1..65535 || sid.size != 8) return false
+    private fun sendUdpPayloadNow(payload: ByteArray) {
+        if (!udpFastActive) return
+        val ch = udpChannel ?: return
+        val target = udpTargetSockAddr ?: return
+        val sid = udpSidBytes ?: return
+        val key = udpKeySpec ?: return
+        if (sid.size != 8) return
 
-        udpScope.launch {
-            try {
-                val seq = udpSeq.incrementAndGet()
-                val pkt = buildUdpPacket(sid, key, seq, payload)
-                sock.send(DatagramPacket(pkt, pkt.size, addr, port))
-            } catch (e: Exception) {
-                if (udpSocket === sock) {
-                    udpFastActive = false
-                }
-                Log.w(tag, "sendUdpFastInput failed: ${e.message}")
+        try {
+            val cipher = udpCipher ?: Cipher.getInstance("AES/GCM/NoPadding").also { udpCipher = it }
+            val seq = udpSeq.incrementAndGet()
+            val pkt = buildUdpPacket(sid, key, seq, payload, cipher, udpHeaderBuf, udpNonceBuf)
+            ch.send(ByteBuffer.wrap(pkt), target)
+        } catch (e: Exception) {
+            if (udpChannel === ch) {
+                udpFastActive = false
+            }
+            Log.w(tag, "sendUdpFastInput failed: ${e.message}")
+        }
+    }
+
+    private fun sendUdpConflatedMove(payload: ByteArray): Boolean {
+        if (!udpFastActive || udpChannel == null || udpTargetSockAddr == null) return false
+        udpPendingMove.set(payload)
+        if (udpMoveScheduled.compareAndSet(false, true)) {
+            udpScope.launch {
+                udpMoveScheduled.set(false)
+                val bytes = udpPendingMove.getAndSet(null) ?: return@launch
+                sendUdpPayloadNow(bytes)
+            }
+        }
+        return true
+    }
+
+    private fun sendUdpCoalescedRel(dx: Int, dy: Int): Boolean {
+        if (!udpFastActive || udpChannel == null || udpTargetSockAddr == null) return false
+        udpPendingRelDx.addAndGet(dx)
+        udpPendingRelDy.addAndGet(dy)
+        if (udpRelScheduled.compareAndSet(false, true)) {
+            udpScope.launch {
+                udpRelScheduled.set(false)
+                val rdx = udpPendingRelDx.getAndSet(0)
+                val rdy = udpPendingRelDy.getAndSet(0)
+                if (rdx == 0 && rdy == 0) return@launch
+                val relBytes = JSONObject().apply {
+                    put("type", "mouse_rel")
+                    put("dx", rdx)
+                    put("dy", rdy)
+                }.toString().toByteArray(Charsets.UTF_8)
+                sendUdpPayloadNow(relBytes)
             }
         }
         return true
@@ -1991,20 +2322,13 @@ class XbConnectionManager(context: Context) {
             put("x", x.coerceIn(0f, 1f).toDouble())
             put("y", y.coerceIn(0f, 1f).toDouble())
         }.toString().toByteArray(Charsets.UTF_8)
-        if (udpFastActive && sendUdpFastInput(bytes)) return
+        if (udpFastActive && sendUdpConflatedMove(bytes)) return
         sendConflatedInput(bytes)
     }
 
     fun sendMouseRel(dx: Int, dy: Int) {
         if (dx == 0 && dy == 0) return
-        if (udpFastActive) {
-            val relBytes = JSONObject().apply {
-                put("type", "mouse_rel")
-                put("dx", dx)
-                put("dy", dy)
-            }.toString().toByteArray(Charsets.UTF_8)
-            if (sendUdpFastInput(relBytes)) return
-        }
+        if (udpFastActive && sendUdpCoalescedRel(dx, dy)) return
         pendingRelDx.addAndGet(dx)
         pendingRelDy.addAndGet(dy)
         if (relFlushScheduled.compareAndSet(false, true)) {
@@ -2090,7 +2414,7 @@ class XbConnectionManager(context: Context) {
             put("pointers", arr)
         }.toString().toByteArray(Charsets.UTF_8)
         if (allMoves) {
-            if (udpFastActive && sendUdpFastInput(bytes)) return
+            if (udpFastActive && sendUdpConflatedMove(bytes)) return
             sendConflatedInput(bytes)
         } else {
             sendFrame(Protocol.CHANNEL_INPUT, bytes)
@@ -2126,6 +2450,11 @@ class XbConnectionManager(context: Context) {
     }
 
     fun sendStreamEnable(enable: Boolean) {
+        streamEnabledActive = enable
+        currentConfig = currentConfig?.copy(startStreamOnConnect = enable)
+        synchronized(writeLock) {
+            runCatching { activeSocket?.soTimeout = if (enable) 8000 else 28000 }
+        }
         sendCtrl(JSONObject().apply {
             put("type", "stream_enable")
             put("enable", enable)
@@ -2216,6 +2545,29 @@ class XbConnectionManager(context: Context) {
         sendCtrl(JSONObject().apply {
             put("type", "display_config")
             put("action", "restore")
+        })
+    }
+
+    fun setHostRatioClarity(
+        aspect: Double,
+        targetHeight: Int,
+        restoreOrigRatio: Boolean,
+        fps: Int,
+        bitrateKbps: Int,
+        codec: String
+    ) {
+        val isRelay = _connectionPath.value == ConnectionPath.RELAY_HUB
+        val clampedFps = if (isRelay) minOf(fps, 60) else fps.coerceIn(30, 200)
+        val clampedBitrate = if (isRelay) minOf(bitrateKbps, 3500) else bitrateKbps
+        sendCtrl(JSONObject().apply {
+            put("type", "display_config")
+            put("action", "set_ratio_clarity")
+            put("aspect", aspect)
+            put("target_height", targetHeight)
+            put("restore_orig_ratio", restoreOrigRatio)
+            put("fps", clampedFps)
+            put("bitrate_kbps", clampedBitrate)
+            put("codec", codec)
         })
     }
 

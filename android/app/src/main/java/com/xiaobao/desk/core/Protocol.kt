@@ -95,7 +95,8 @@ data class ConnectionConfig(
     val superScreen: Boolean = false,
     val migrateWindows: Boolean = true,
     val startStreamOnConnect: Boolean = true,
-    val allowRelay: Boolean = false
+    val allowRelay: Boolean = false,
+    val preferRelayOnly: Boolean = false
 )
 
 data class CursorShapeState(
@@ -108,6 +109,7 @@ data class CursorShapeState(
 )
 
 fun normalizeResolutionTier(tier: String): String = when (tier.trim().lowercase()) {
+    "native", "auto", "original", "source" -> "native"
     "480p" -> "480p"
     "720p" -> "720p"
     "1080p" -> "1080p"
@@ -116,6 +118,7 @@ fun normalizeResolutionTier(tier: String): String = when (tier.trim().lowercase(
 }
 
 fun resolutionTierDimensions(tier: String): Pair<Int, Int> = when (normalizeResolutionTier(tier)) {
+    "native" -> 0 to 0
     "480p" -> 854 to 480
     "720p" -> 1280 to 720
     "2k" -> 2560 to 1440
@@ -123,8 +126,35 @@ fun resolutionTierDimensions(tier: String): Pair<Int, Int> = when (normalizeReso
 }
 
 fun normalizeTouchMode(mode: String): String = when (mode.trim().lowercase()) {
-    "trackpad" -> "trackpad"
+    "trackpad", "direct_mouse" -> "trackpad"
     else -> "native_touch"
+}
+
+fun recommendedMinBitrateMbps(tier: String, fps: Int): Int = when (normalizeResolutionTier(tier)) {
+    "native" -> when {
+        fps >= 144 -> 22
+        fps >= 90 -> 18
+        fps >= 60 -> 14
+        else -> 10
+    }
+    "480p" -> if (fps >= 90) 5 else 3
+    "720p" -> when {
+        fps >= 144 -> 10
+        fps >= 90 -> 8
+        else -> 6
+    }
+    "1080p" -> when {
+        fps >= 144 -> 18
+        fps >= 90 -> 14
+        fps >= 60 -> 10
+        else -> 8
+    }
+    "2k" -> when {
+        fps >= 144 -> 28
+        fps >= 90 -> 22
+        else -> 16
+    }
+    else -> 6
 }
 
 data class TouchPointer(

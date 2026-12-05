@@ -50,15 +50,38 @@ type ConPTY struct {
 	closed bool
 }
 
-// StartPowerShell spawns an interactive PowerShell session inside a Windows ConPTY
-// and streams stdout bytes as 0x05 TERM / 0x03 stdout_data frames to sink.
-func StartPowerShell(cols, rows uint16, sink *protocol.FrameConn) (*ConPTY, error) {
+func clampCoord(cols, rows uint16) (uint16, uint16) {
 	if cols == 0 {
 		cols = 120
+	} else if cols < 20 {
+		cols = 20
+	} else if cols > 400 {
+		cols = 400
 	}
 	if rows == 0 {
 		rows = 36
+	} else if rows < 6 {
+		rows = 6
+	} else if rows > 150 {
+		rows = 150
 	}
+	return cols, rows
+}
+
+// StartPowerShell spawns an interactive PowerShell session inside a Windows ConPTY
+// and streams stdout bytes as 0x05 TERM / 0x03 stdout_data frames to sink.
+func StartPowerShell(cols, rows uint16, sink *protocol.FrameConn) (*ConPTY, error) {
+	return StartPowerShellCallback(cols, rows, func(chunk []byte) {
+		if sink != nil && len(chunk) > 0 {
+			_ = sink.WriteSubcmdBytes(protocol.ChannelTERM, protocol.TermStdout, chunk)
+		}
+	}, nil)
+}
+
+// StartPowerShellCallback spawns an interactive PowerShell session inside a Windows ConPTY
+// and forwards raw stdout chunks and exit notifications to callbacks.
+func StartPowerShellCallback(cols, rows uint16, onStdout func([]byte), onExit func()) (*ConPTY, error) {
+	cols, rows = clampCoord(cols, rows)
 
 	var inRead, inWrite syscall.Handle
 	if err := syscall.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
@@ -135,7 +158,7 @@ func StartPowerShell(cols, rows uint16, sink *protocol.FrameConn) (*ConPTY, erro
 	siEx.StartupInfo.Flags = syscall.STARTF_USESTDHANDLES
 	siEx.AttributeList = attrList
 
-	cmdLine, err := syscall.UTF16PtrFromString("powershell.exe -NoLogo")
+	cmdLine, err := syscall.UTF16PtrFromString(`powershell.exe -NoLogo -NoExit -Command "chcp 65001 > $null; [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; Clear-Host"`)
 	if err != nil {
 		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
 		_ = syscall.CloseHandle(inWrite)
@@ -171,16 +194,23 @@ func StartPowerShell(cols, rows uint16, sink *protocol.FrameConn) (*ConPTY, erro
 		threadH:    pi.Thread,
 	}
 
-	go c.readLoop(sink)
+	go c.readLoopCallback(onStdout, onExit)
 	return c, nil
 }
 
-func (c *ConPTY) readLoop(sink *protocol.FrameConn) {
+func (c *ConPTY) readLoopCallback(onStdout func([]byte), onExit func()) {
+	defer func() {
+		if onExit != nil {
+			onExit()
+		}
+	}()
 	buf := make([]byte, 8192)
 	for {
 		n, err := c.outRead.Read(buf)
-		if n > 0 && sink != nil {
-			_ = sink.WriteSubcmdBytes(protocol.ChannelTERM, protocol.TermStdout, buf[:n])
+		if n > 0 && onStdout != nil {
+			cp := make([]byte, n)
+			copy(cp, buf[:n])
+			onStdout(cp)
 		}
 		if err != nil {
 			if err != io.EOF {
@@ -202,6 +232,7 @@ func (c *ConPTY) WriteStdin(data []byte) error {
 }
 
 func (c *ConPTY) Resize(cols, rows uint16) error {
+	cols, rows = clampCoord(cols, rows)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.hPC == 0 {

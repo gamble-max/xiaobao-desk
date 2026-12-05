@@ -36,6 +36,15 @@ void CaptureDxgi::Shutdown() {
     staging_nv12_.Reset();
     video_ctx_.Reset();
     video_dev_.Reset();
+    scale_src_srv_.Reset();
+    scale_src_tex_ = nullptr;
+    scaled_rtv_.Reset();
+    scaled_bgra_.Reset();
+    scale_rast_.Reset();
+    scale_cb_.Reset();
+    scale_ps_.Reset();
+    scale_vs_.Reset();
+    scaled_w_ = scaled_h_ = 0;
     cursor_rast_.Reset();
     cursor_blend_.Reset();
     cursor_sampler_.Reset();
@@ -183,6 +192,15 @@ bool CaptureDxgi::create_high_perf_device(std::string& err, const LUID* preferre
     staging_nv12_.Reset();
     video_ctx_.Reset();
     video_dev_.Reset();
+    scale_src_srv_.Reset();
+    scale_src_tex_ = nullptr;
+    scaled_rtv_.Reset();
+    scaled_bgra_.Reset();
+    scale_rast_.Reset();
+    scale_cb_.Reset();
+    scale_ps_.Reset();
+    scale_vs_.Reset();
+    scaled_w_ = scaled_h_ = 0;
     cursor_rast_.Reset();
     cursor_blend_.Reset();
     cursor_sampler_.Reset();
@@ -266,6 +284,7 @@ bool CaptureDxgi::create_high_perf_device(std::string& err, const LUID* preferre
 
 bool CaptureDxgi::Init(std::string& err) {
     Shutdown();
+    wgc_.SetCursorCaptureEnabled(burn_in_cursor_);
     auto list = enumerate_outputs();
     const LUID* pref = (!list.empty()) ? &list[0].adapter_luid : nullptr;
     if (!create_high_perf_device(err, pref)) {
@@ -284,6 +303,8 @@ bool CaptureDxgi::ConsumeAdapterChanged() {
 bool CaptureDxgi::ReinitDuplication(std::string& err) {
     wgc_.Shutdown();
     dupl_.Reset();
+    scale_src_srv_.Reset();
+    scale_src_tex_ = nullptr;
     cursor_rast_.Reset();
     cursor_blend_.Reset();
     cursor_sampler_.Reset();
@@ -443,9 +464,11 @@ bool CaptureDxgi::ReinitDuplication(std::string& err) {
 
     // Hybrid Optimus or DuplicateOutput unsupported/failed -> fallback to Windows.Graphics.Capture on d3d_dev_
     dupl_.Reset();
+    wgc_.SetCursorCaptureEnabled(burn_in_cursor_);
     if (!wgc_.Init(device_.Get(), target.hmonitor, target_w, target_h, err)) {
         return false;
     }
+    wgc_.SetCursorCaptureEnabled(burn_in_cursor_);
     use_wgc_ = true;
     desktop_w_ = wgc_.Width();
     desktop_h_ = wgc_.Height();
@@ -458,6 +481,7 @@ uint32_t CaptureDxgi::OutputCount() const {
 
 bool CaptureDxgi::SetOutputIndex(uint32_t idx, std::string& err) {
     output_idx_ = idx;
+    wgc_.SetCursorCaptureEnabled(burn_in_cursor_);
     return ReinitDuplication(err);
 }
 
@@ -486,6 +510,9 @@ int CaptureDxgi::AcquireFrame(int timeout_ms, ID3D11Texture2D** out_bgra_tex, bo
             desktop_w_ = w;
             desktop_h_ = h;
             vp_in_view_.Reset();
+            vp_in_tex_ = nullptr;
+            scale_src_srv_.Reset();
+            scale_src_tex_ = nullptr;
         }
         if (rc < 0) {
             out_access_lost = true;
@@ -503,9 +530,6 @@ int CaptureDxgi::AcquireFrame(int timeout_ms, ID3D11Texture2D** out_bgra_tex, bo
     HRESULT hr = dupl_->AcquireNextFrame(static_cast<UINT>(timeout_ms), &info, &res);
 
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        if (has_frame_ && out_bgra_tex) {
-            *out_bgra_tex = cached_bgra_.Get();
-        }
         return 0;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
@@ -516,14 +540,21 @@ int CaptureDxgi::AcquireFrame(int timeout_ms, ID3D11Texture2D** out_bgra_tex, bo
         return -1;
     }
 
-    ComPtr<ID3D11Texture2D> frame_tex;
-    hr = res.As(&frame_tex);
-    if (SUCCEEDED(hr) && frame_tex) {
-        context_->CopyResource(cached_bgra_.Get(), frame_tex.Get());
-        has_frame_ = true;
+    const bool has_desktop_present = (info.LastPresentTime.QuadPart != 0);
+    const bool has_mouse_update = (info.LastMouseUpdateTime.QuadPart != 0);
+    if (has_desktop_present || !has_frame_) {
+        ComPtr<ID3D11Texture2D> frame_tex;
+        hr = res.As(&frame_tex);
+        if (SUCCEEDED(hr) && frame_tex) {
+            context_->CopyResource(cached_bgra_.Get(), frame_tex.Get());
+            has_frame_ = true;
+        }
     }
     dupl_->ReleaseFrame();
 
+    if (!has_desktop_present && !has_mouse_update && has_frame_) {
+        return 0;
+    }
     if (has_frame_ && out_bgra_tex) {
         *out_bgra_tex = cached_bgra_.Get();
     }
@@ -639,13 +670,14 @@ bool CaptureDxgi::ExtractCursorBgra64(HCURSOR hcur, std::vector<uint8_t>& out_bg
         const uint8_t* pw = static_cast<const uint8_t*>(bitsWhite);
         out_bgra.assign(kCurSize * kCurSize * 4, 0);
 
-        bool has_alpha = false;
+        int visible_alpha_cnt = 0;
         for (int i = 0; i < kCurSize * kCurSize; ++i) {
-            if (pb[i * 4 + 3] != 0) {
-                has_alpha = true;
-                break;
+            if (pb[i * 4 + 3] >= 16) {
+                ++visible_alpha_cnt;
+                if (visible_alpha_cnt >= 4) break;
             }
         }
+        bool has_alpha = (visible_alpha_cnt >= 4);
 
         if (has_alpha) {
             memcpy(out_bgra.data(), pb, out_bgra.size());
@@ -674,9 +706,18 @@ bool CaptureDxgi::ExtractCursorBgra64(HCURSOR hcur, std::vector<uint8_t>& out_bg
                 }
             }
         }
-        out_hot_x = hotX;
-        out_hot_y = hotY;
-        ok = true;
+        int out_visible_cnt = 0;
+        for (int i = 0; i < kCurSize * kCurSize; ++i) {
+            if (out_bgra[i * 4 + 3] >= 16) {
+                ++out_visible_cnt;
+                if (out_visible_cnt >= 4) break;
+            }
+        }
+        if (out_visible_cnt >= 4) {
+            out_hot_x = hotX;
+            out_hot_y = hotY;
+            ok = true;
+        }
     }
 
     if (hbmBlack) DeleteObject(hbmBlack);
@@ -729,8 +770,13 @@ bool CaptureDxgi::update_cursor_texture(HCURSOR hcur) {
     return false;
 }
 
+void CaptureDxgi::SetHostCursorBurnIn(bool enabled) {
+    burn_in_cursor_ = enabled;
+    wgc_.SetCursorCaptureEnabled(enabled);
+}
+
 ID3D11Texture2D* CaptureDxgi::CompositeCursorGpu(ID3D11Texture2D* src_bgra) {
-    if (use_wgc_ || !src_bgra || !composited_bgra_ || !composited_rtv_ || !ensure_cursor_pipeline()) {
+    if (!burn_in_cursor_ || use_wgc_ || !src_bgra || !composited_bgra_ || !composited_rtv_ || !ensure_cursor_pipeline()) {
         return src_bgra;
     }
     CURSORINFO ci{};
@@ -771,6 +817,203 @@ ID3D11Texture2D* CaptureDxgi::CompositeCursorGpu(ID3D11Texture2D* src_bgra) {
     return composited_bgra_.Get();
 }
 
+bool CaptureDxgi::ensure_scale_pipeline() {
+    if (scale_vs_ && scale_ps_ && scale_cb_ && scale_rast_) {
+        return true;
+    }
+    if (!device_) return false;
+
+    static const char* kScaleVsSrc =
+        "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };"
+        "VSOut main(uint id : SV_VertexID) {"
+        "  VSOut o;"
+        "  float2 uv = float2((id & 1) ? 1.0 : 0.0, (id & 2) ? 1.0 : 0.0);"
+        "  o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);"
+        "  o.uv = uv;"
+        "  return o;"
+        "}";
+
+    static const char* kScalePsSrc =
+        "cbuffer ScaleParams : register(b0) { float2 srcSize; float2 dstSize; };"
+        "Texture2D tex0 : register(t0);"
+        "float lanczos2(float x) {"
+        "  float ax = abs(x);"
+        "  if (ax < 1e-5) return 1.0;"
+        "  if (ax >= 2.0) return 0.0;"
+        "  float px = 3.14159265 * ax;"
+        "  return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));"
+        "}"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
+        "  float2 srcPos = uv * srcSize - 0.5;"
+        "  int2 base = int2(floor(srcPos));"
+        "  float2 fracPos = srcPos - float2(base);"
+        "  float2 effScale = clamp(srcSize / max(dstSize, float2(1.0, 1.0)), 1.0, 2.0);"
+        "  float2 invScale = 1.0 / effScale;"
+        "  int2 maxCoord = int2(srcSize) - int2(1, 1);"
+        "  float wx[8];"
+        "  float wy[8];"
+        "  float sumWx = 0.0;"
+        "  float sumWy = 0.0;"
+        "  [unroll] for (int i = 0; i < 8; ++i) {"
+        "    int o = i - 3;"
+        "    float rx = (float(o) - fracPos.x) * invScale.x;"
+        "    float ry = (float(o) - fracPos.y) * invScale.y;"
+        "    wx[i] = lanczos2(rx);"
+        "    wy[i] = lanczos2(ry);"
+        "    sumWx += wx[i];"
+        "    sumWy += wy[i];"
+        "  }"
+        "  float invSumX = (abs(sumWx) > 1e-5) ? (1.0 / sumWx) : 1.0;"
+        "  float invSumY = (abs(sumWy) > 1e-5) ? (1.0 / sumWy) : 1.0;"
+        "  float3 accum = float3(0.0, 0.0, 0.0);"
+        "  [unroll] for (int iy = 0; iy < 8; ++iy) {"
+        "    int sy = clamp(base.y + (iy - 3), 0, maxCoord.y);"
+        "    float ky = wy[iy] * invSumY;"
+        "    float3 rowAccum = float3(0.0, 0.0, 0.0);"
+        "    [unroll] for (int ix = 0; ix < 8; ++ix) {"
+        "      int sx = clamp(base.x + (ix - 3), 0, maxCoord.x);"
+        "      float3 c = tex0.Load(int3(sx, sy, 0)).rgb;"
+        "      rowAccum += c * (wx[ix] * invSumX);"
+        "    }"
+        "    accum += rowAccum * ky;"
+        "  }"
+        "  int2 p0 = clamp(base, int2(0, 0), maxCoord);"
+        "  int2 p1 = clamp(base + int2(1, 1), int2(0, 0), maxCoord);"
+        "  float3 c00 = tex0.Load(int3(p0.x, p0.y, 0)).rgb;"
+        "  float3 c10 = tex0.Load(int3(p1.x, p0.y, 0)).rgb;"
+        "  float3 c01 = tex0.Load(int3(p0.x, p1.y, 0)).rgb;"
+        "  float3 c11 = tex0.Load(int3(p1.x, p1.y, 0)).rgb;"
+        "  float3 minC = min(min(c00, c10), min(c01, c11));"
+        "  float3 maxC = max(max(c00, c10), max(c01, c11));"
+        "  float3 clamped = clamp(accum, minC - 0.08, maxC + 0.08);"
+        "  return float4(saturate(clamped), 1.0);"
+        "}";
+
+    ComPtr<ID3DBlob> vsBlob, psBlob;
+    if (FAILED(D3DCompile(kScaleVsSrc, strlen(kScaleVsSrc), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsBlob, nullptr))) {
+        return false;
+    }
+    if (FAILED(D3DCompile(kScalePsSrc, strlen(kScalePsSrc), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &psBlob, nullptr))) {
+        return false;
+    }
+    if (FAILED(device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &scale_vs_))) {
+        return false;
+    }
+    if (FAILED(device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &scale_ps_))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = 16;
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device_->CreateBuffer(&cbd, nullptr, &scale_cb_))) {
+        return false;
+    }
+
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    if (FAILED(device_->CreateRasterizerState(&rd, &scale_rast_))) {
+        return false;
+    }
+    return true;
+}
+
+ID3D11Texture2D* CaptureDxgi::scale_bgra_sharp(ID3D11Texture2D* src_bgra,
+                                               uint32_t src_w,
+                                               uint32_t src_h,
+                                               uint32_t dst_w,
+                                               uint32_t dst_h,
+                                               const RECT& dest_rect) {
+    if (!src_bgra || !device_ || !context_ || !ensure_scale_pipeline()) {
+        return nullptr;
+    }
+
+    if (!scaled_bgra_ || !scaled_rtv_ || scaled_w_ != dst_w || scaled_h_ != dst_h) {
+        scaled_rtv_.Reset();
+        scaled_bgra_.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = dst_w;
+        td.Height = dst_h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &scaled_bgra_)) || !scaled_bgra_) {
+            return nullptr;
+        }
+        if (FAILED(device_->CreateRenderTargetView(scaled_bgra_.Get(), nullptr, &scaled_rtv_)) || !scaled_rtv_) {
+            scaled_bgra_.Reset();
+            return nullptr;
+        }
+        scaled_w_ = dst_w;
+        scaled_h_ = dst_h;
+    }
+
+    if (src_bgra != scale_src_tex_ || !scale_src_srv_) {
+        scale_src_srv_.Reset();
+        scale_src_tex_ = nullptr;
+        if (FAILED(device_->CreateShaderResourceView(src_bgra, nullptr, &scale_src_srv_)) || !scale_src_srv_) {
+            return nullptr;
+        }
+        scale_src_tex_ = src_bgra;
+    }
+
+    const float fit_w = static_cast<float>(std::max<LONG>(1L, dest_rect.right - dest_rect.left));
+    const float fit_h = static_cast<float>(std::max<LONG>(1L, dest_rect.bottom - dest_rect.top));
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(scale_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return nullptr;
+    }
+    float* cb = static_cast<float*>(mapped.pData);
+    cb[0] = static_cast<float>(src_w);
+    cb[1] = static_cast<float>(src_h);
+    cb[2] = fit_w;
+    cb[3] = fit_h;
+    context_->Unmap(scale_cb_.Get(), 0);
+
+    ID3D11RenderTargetView* rtv = scaled_rtv_.Get();
+    context_->OMSetRenderTargets(1, &rtv, nullptr);
+    if (dest_rect.left > 0 || dest_rect.top > 0 ||
+        dest_rect.right < static_cast<LONG>(dst_w) || dest_rect.bottom < static_cast<LONG>(dst_h)) {
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        context_->ClearRenderTargetView(rtv, black);
+    }
+
+    D3D11_VIEWPORT vp{
+        static_cast<float>(dest_rect.left),
+        static_cast<float>(dest_rect.top),
+        fit_w,
+        fit_h,
+        0.0f,
+        1.0f
+    };
+    context_->RSSetViewports(1, &vp);
+    context_->RSSetState(scale_rast_.Get());
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context_->VSSetShader(scale_vs_.Get(), nullptr, 0);
+    context_->PSSetShader(scale_ps_.Get(), nullptr, 0);
+    ID3D11Buffer* cbs = scale_cb_.Get();
+    context_->PSSetConstantBuffers(0, 1, &cbs);
+    ID3D11ShaderResourceView* srv = scale_src_srv_.Get();
+    context_->PSSetShaderResources(0, 1, &srv);
+    const float blendFactor[4] = { 0, 0, 0, 0 };
+    context_->OMSetBlendState(nullptr, blendFactor, 0xFFFFFFFF);
+    context_->Draw(4, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context_->PSSetShaderResources(0, 1, &nullSrv);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    return scaled_bgra_.Get();
+}
+
 bool CaptureDxgi::ensure_video_processor(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h) {
     if (!video_dev_ || !video_ctx_) return false;
     if (vp_ && vp_src_w_ == src_w && vp_src_h_ == src_h && vp_dst_w_ == dst_w && vp_dst_h_ == dst_h) {
@@ -790,10 +1033,14 @@ bool CaptureDxgi::ensure_video_processor(uint32_t src_w, uint32_t src_h, uint32_
     cdesc.InputHeight = src_h;
     cdesc.OutputWidth = dst_w;
     cdesc.OutputHeight = dst_h;
-    cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
 
     HRESULT hr = video_dev_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = video_dev_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_);
+        if (FAILED(hr)) return false;
+    }
 
     hr = video_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_);
     if (FAILED(hr)) return false;
@@ -817,6 +1064,28 @@ bool CaptureDxgi::ensure_video_processor(uint32_t src_w, uint32_t src_h, uint32_
     hr = video_dev_->CreateVideoProcessorOutputView(nv12_tex_.Get(), vp_enum_.Get(), &ovd, &vp_out_view_);
     if (FAILED(hr)) return false;
 
+    ComPtr<ID3D11VideoContext1> vctx1;
+    if (SUCCEEDED(video_ctx_.As(&vctx1)) && vctx1) {
+        vctx1->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        vctx1->VideoProcessorSetOutputColorSpace1(vp_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+    } else {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+        in_cs.Usage = 0;
+        in_cs.RGB_Range = 0;
+        in_cs.YCbCr_Matrix = 1; // BT.709
+        in_cs.YCbCr_xvYCC = 0;
+        in_cs.Nominal_Range = 2; // 0-255
+        video_ctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+        out_cs.Usage = 0;
+        out_cs.RGB_Range = 0;
+        out_cs.YCbCr_Matrix = 1; // BT.709
+        out_cs.YCbCr_xvYCC = 0;
+        out_cs.Nominal_Range = 1; // 16-235 studio range
+        video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
+    }
+
     vp_src_w_ = src_w;
     vp_src_h_ = src_h;
     vp_dst_w_ = dst_w;
@@ -830,6 +1099,35 @@ bool CaptureDxgi::ConvertBgraToNv12(ID3D11Texture2D* src_bgra, uint32_t dst_w, u
 
     D3D11_TEXTURE2D_DESC sdesc{};
     src_bgra->GetDesc(&sdesc);
+
+    RECT target_rect{ 0, 0, static_cast<LONG>(dst_w), static_cast<LONG>(dst_h) };
+
+    // Preserve source aspect ratio (letterbox/pillarbox) so output is never stretched
+    RECT dest_rect = target_rect;
+    if (sdesc.Width > 0 && sdesc.Height > 0 && dst_w > 0 && dst_h > 0) {
+        double src_ar = static_cast<double>(sdesc.Width) / static_cast<double>(sdesc.Height);
+        double dst_ar = static_cast<double>(dst_w) / static_cast<double>(dst_h);
+        if (std::abs(src_ar - dst_ar) > 0.005) {
+            if (dst_ar > src_ar) {
+                LONG fit_w = static_cast<LONG>(std::lround(static_cast<double>(dst_h) * src_ar)) & ~1L;
+                LONG pad_x = (static_cast<LONG>(dst_w) - fit_w) / 2;
+                dest_rect = RECT{ pad_x, 0, pad_x + fit_w, static_cast<LONG>(dst_h) };
+            } else {
+                LONG fit_h = static_cast<LONG>(std::lround(static_cast<double>(dst_w) / src_ar)) & ~1L;
+                LONG pad_y = (static_cast<LONG>(dst_h) - fit_h) / 2;
+                dest_rect = RECT{ 0, pad_y, static_cast<LONG>(dst_w), pad_y + fit_h };
+            }
+        }
+    }
+
+    if (sdesc.Width != dst_w || sdesc.Height != dst_h) {
+        if (ID3D11Texture2D* sharp_tex = scale_bgra_sharp(src_bgra, sdesc.Width, sdesc.Height, dst_w, dst_h, dest_rect)) {
+            src_bgra = sharp_tex;
+            sdesc.Width = dst_w;
+            sdesc.Height = dst_h;
+            dest_rect = target_rect;
+        }
+    }
 
     if (!ensure_video_processor(sdesc.Width, sdesc.Height, dst_w, dst_h)) {
         return false;
@@ -855,25 +1153,6 @@ bool CaptureDxgi::ConvertBgraToNv12(ID3D11Texture2D* src_bgra, uint32_t dst_w, u
     }
 
     RECT src_rect{ 0, 0, static_cast<LONG>(sdesc.Width), static_cast<LONG>(sdesc.Height) };
-    RECT target_rect{ 0, 0, static_cast<LONG>(dst_w), static_cast<LONG>(dst_h) };
-
-    // Preserve source aspect ratio (letterbox/pillarbox) so output is never stretched
-    RECT dest_rect = target_rect;
-    if (sdesc.Width > 0 && sdesc.Height > 0 && dst_w > 0 && dst_h > 0) {
-        double src_ar = static_cast<double>(sdesc.Width) / static_cast<double>(sdesc.Height);
-        double dst_ar = static_cast<double>(dst_w) / static_cast<double>(dst_h);
-        if (std::abs(src_ar - dst_ar) > 0.005) {
-            if (dst_ar > src_ar) {
-                LONG fit_w = static_cast<LONG>(std::lround(static_cast<double>(dst_h) * src_ar)) & ~1L;
-                LONG pad_x = (static_cast<LONG>(dst_w) - fit_w) / 2;
-                dest_rect = RECT{ pad_x, 0, pad_x + fit_w, static_cast<LONG>(dst_h) };
-            } else {
-                LONG fit_h = static_cast<LONG>(std::lround(static_cast<double>(dst_w) / src_ar)) & ~1L;
-                LONG pad_y = (static_cast<LONG>(dst_h) - fit_h) / 2;
-                dest_rect = RECT{ 0, pad_y, static_cast<LONG>(dst_w), pad_y + fit_h };
-            }
-        }
-    }
 
     D3D11_VIDEO_COLOR bg_color{};
     bg_color.YCbCr = { 0.0625f, 0.5f, 0.5f, 1.0f };

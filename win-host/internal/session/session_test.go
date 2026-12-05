@@ -236,3 +236,82 @@ func TestUDPReadySentOnAuth(t *testing.T) {
 		t.Fatalf("expected UnregisterUDPSession(%d), got called=%v sid=%d", reg.registeredSID, reg.calledUnreg, reg.unregisteredSID)
 	}
 }
+
+func TestTerminalOnlySessionWithoutMedia(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	srvFC := protocol.NewFrameConn(srvConn)
+	cliFC := protocol.NewFrameConn(cliConn)
+
+	cfg := &config.Config{
+		HostPassword:   "TestStrongPassword!123",
+		EnableTerminal: false,
+		FileRootDir:    t.TempDir(),
+	}
+
+	reg := &mockUDPRegistrar{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		HandleConnection(srvConn, srvFC, cfg, nil, reg, "test-term-only")
+	}()
+
+	chFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	var ch protocol.ChallengeMsg
+	_ = json.Unmarshal(chFrame.Payload, &ch)
+
+	hmacHex := security.ComputeAuthHMAC(ch.Nonce, []byte(cfg.HostPassword))
+	if err := cliFC.WriteCTRL(protocol.AuthMsg{
+		Type:     "auth",
+		DeviceID: "test-device",
+		Role:     "client",
+		Mode:     "terminal",
+		HMAC:     hmacHex,
+	}); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	authResp, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read auth_ok: %v", err)
+	}
+	var env protocol.CtrlEnvelope
+	if err := json.Unmarshal(authResp.Payload, &env); err != nil || env.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s", string(authResp.Payload))
+	}
+
+	if reg.calledReg {
+		t.Fatalf("expected terminal-only session to skip UDP fast-path registration")
+	}
+
+	const wantTs int64 = 1732500999999
+	if err := cliFC.WriteCTRL(protocol.PingPongMsg{Type: "ping", Ts: wantTs}); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	pongFrame, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read pong (no udp_ready should precede it): %v", err)
+	}
+	var pong protocol.PingPongMsg
+	if err := json.Unmarshal(pongFrame.Payload, &pong); err != nil || pong.Type != "pong" || pong.Ts != wantTs {
+		t.Fatalf("expected pong ts=%d, got %s", wantTs, string(pongFrame.Payload))
+	}
+
+	if err := cliFC.WriteSubcmdJSON(protocol.ChannelTERM, protocol.TermOpen, protocol.TermSizeMsg{Cols: 80, Rows: 24}); err != nil {
+		t.Fatalf("write TermOpen: %v", err)
+	}
+	termResp, err := cliFC.ReadFrame()
+	if err != nil {
+		t.Fatalf("read TermOpen response: %v", err)
+	}
+	if termResp.Channel != protocol.ChannelTERM || len(termResp.Payload) < 2 || termResp.Payload[0] != protocol.TermStdout {
+		t.Fatalf("expected ChannelTERM stdout response, got ch=0x%02x", termResp.Channel)
+	}
+
+	_ = cliFC.Close()
+	<-done
+}

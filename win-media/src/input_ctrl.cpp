@@ -231,26 +231,21 @@ void InputCtrl::HandleInputJson(const JsonValue& msg) {
         int64_t dy = msg.get_int("dy", 0);
         const bool has_xy = (msg.get("x") != nullptr && msg.get("y") != nullptr);
         if (has_xy) {
-            POINT pt = norm_to_screen_px(msg.get_double("x", 0.5), msg.get_double("y", 0.5));
-            HWND hwnd = WindowFromPoint(pt);
-            if (hwnd != nullptr) {
-                if (dy != 0) {
-                    PostMessageW(hwnd, WM_MOUSEWHEEL,
-                                 MAKEWPARAM(0, static_cast<SHORT>(std::clamp<int64_t>(dy, -32768, 32767))),
-                                 MAKELPARAM(pt.x, pt.y));
-                }
-                if (dx != 0) {
-                    PostMessageW(hwnd, WM_MOUSEHWHEEL,
-                                 MAKEWPARAM(0, static_cast<SHORT>(std::clamp<int64_t>(dx, -32768, 32767))),
-                                 MAKELPARAM(pt.x, pt.y));
-                }
-                return;
-            }
+            double nx = msg.get_double("x", 0.5);
+            double ny = msg.get_double("y", 0.5);
+            POINT pt = norm_to_screen_px(nx, ny);
             POINT prev{};
             bool restore_prev = preserve_cursor_.load() && !remote_drag_active_ && (GetCursorPos(&prev) != FALSE);
-            INPUT mv{};
-            fill_mouse_abs_coords(msg.get_double("x", 0.5), msg.get_double("y", 0.5), mv);
-            send_inputs_resilient(1, &mv);
+            if (!preserve_cursor_.load()) {
+                POINT cur{};
+                if (!GetCursorPos(&cur) || std::abs(cur.x - pt.x) > 3 || std::abs(cur.y - pt.y) > 3) {
+                    move_cursor_exact(nx, ny);
+                }
+            } else {
+                INPUT mv{};
+                fill_mouse_abs_coords(nx, ny, mv);
+                send_inputs_resilient(1, &mv);
+            }
             if (dy != 0) {
                 INPUT in{};
                 in.type = INPUT_MOUSE;

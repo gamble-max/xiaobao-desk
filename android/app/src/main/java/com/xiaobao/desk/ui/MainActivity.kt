@@ -19,6 +19,7 @@ import com.xiaobao.desk.R
 import com.xiaobao.desk.core.ConnectionConfig
 import com.xiaobao.desk.core.ConnectionPath
 import com.xiaobao.desk.core.ConnectionState
+import com.xiaobao.desk.core.PublicRelayShellClient
 import com.xiaobao.desk.core.XbConnectionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -33,6 +34,9 @@ class MainActivity : AppCompatActivity() {
     lateinit var connectionManager: XbConnectionManager
         private set
 
+    lateinit var publicShellClient: PublicRelayShellClient
+        private set
+
     var activeConfig: ConnectionConfig = ConnectionConfig()
         private set
 
@@ -45,18 +49,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var topBar: LinearLayout
 
     private var isStreaming = false
+    private var isTerminalFullscreen = false
+    var pendingTerminalFullscreen = false
+    var pendingPublicFallbackShell = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         connectionManager = XbConnectionManager(applicationContext)
+        publicShellClient = PublicRelayShellClient(applicationContext)
 
         bottomNav = findViewById(R.id.bottomNav)
         tvStatusBadge = findViewById(R.id.tvConnectionBadge)
         viewStatusDot = findViewById(R.id.viewStatusDot)
         topBar = tvStatusBadge.parent as LinearLayout
-        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "2.0.5"
+        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "2.0.10"
         findViewById<TextView>(R.id.tvAppTitle).text = "XiaobaoDesk v$appVer"
 
         if (savedInstanceState == null) {
@@ -64,6 +72,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         bottomNav.setOnItemSelectedListener { item ->
+            if (isTerminalFullscreen && item.itemId != R.id.nav_terminal) {
+                setTerminalFullscreen(false)
+            }
             when (item.itemId) {
                 R.id.nav_connect -> showTabFragment(ConnectionFragment())
                 R.id.nav_terminal -> showTabFragment(TerminalFragment())
@@ -204,11 +215,125 @@ class MainActivity : AppCompatActivity() {
             .commit()
     }
 
-    fun openTerminalTab() {
+    fun setTerminalFullscreen(enable: Boolean) {
+        isTerminalFullscreen = enable
+        if (isStreaming) return
+        topBar.visibility = if (enable) View.GONE else View.VISIBLE
+        bottomNav.visibility = if (enable) View.GONE else View.VISIBLE
+        setFullscreen(enable)
+    }
+
+    fun connectTerminalFallback(forceRelay: Boolean = false): Boolean {
+        if (forceRelay) {
+            return openPublicFallbackShell(autoFullscreen = true)
+        }
+        val store = ConnectionProfileStore(applicationContext)
+        val profiles = store.loadAll()
+        val p = activeProfileId?.let { id -> profiles.firstOrNull { it.id == id } } ?: profiles.firstOrNull()
+        if (p == null || (p.hubAddress.isBlank() && p.directAddress.isBlank())) {
+            Toast.makeText(this, "请先在连接页添加或配对一台电脑", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val parsedHub = XbConnectionManager.parseHostPort(p.hubAddress.trim(), 21116)
+        val hubHost = parsedHub?.first ?: ""
+        val hubPort = parsedHub?.second ?: 21116
+        val fp = p.certFingerprint.trim()
+        val hostFp = p.hostCertFingerprint.trim().let {
+            if (it.isNotEmpty() || hubHost.isNotEmpty()) it else fp
+        }
+        val prevCfg = connectionManager.getCurrentConfig()
+        val cfg = ConnectionConfig(
+            hubHost = hubHost,
+            hubPort = hubPort,
+            hubCertSha256 = fp.ifEmpty { hostFp },
+            hubSecret = p.hubSecret,
+            hostId = p.hostId.trim().ifEmpty { "default-host" },
+            hostCertSha256 = hostFp,
+            password = p.password,
+            totpCode = prevCfg?.totpCode ?: activeConfig.totpCode,
+            directHostOverride = p.directAddress.trim(),
+            width = 1280,
+            height = 720,
+            fps = 30,
+            bitrateKbps = 2000,
+            codec = p.codec,
+            superScreen = false,
+            migrateWindows = false,
+            startStreamOnConnect = false,
+            allowRelay = false,
+            preferRelayOnly = false
+        )
+        activeProfileId = p.id
+        activeConfig = cfg
+        connectionManager.connect(cfg)
+        return true
+    }
+
+    fun openPublicFallbackShell(autoFullscreen: Boolean = true): Boolean {
+        val store = ConnectionProfileStore(applicationContext)
+        val profiles = store.loadAll()
+        val p = activeProfileId?.let { id -> profiles.firstOrNull { it.id == id } } ?: profiles.firstOrNull()
+        if (p == null) {
+            Toast.makeText(this, "请先在连接页添加或配对一台电脑", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val hostFp = p.hostCertFingerprint.trim().ifEmpty { p.certFingerprint.trim() }
+        if (hostFp.isBlank() || p.password.isBlank()) {
+            Toast.makeText(this, "该设备缺少主机指纹或密码，无法启用公共端到端加密通道", Toast.LENGTH_LONG).show()
+            return false
+        }
+        activeProfileId = p.id
+        if (connectionManager.connectionState.value != ConnectionState.CONNECTED || connectionManager.isConnectionStale()) {
+            connectionManager.disconnect()
+        }
+        pendingPublicFallbackShell = true
         if (isStreaming) {
             exitStreaming()
         }
-        bottomNav.selectedItemId = R.id.nav_terminal
+        if (bottomNav.selectedItemId == R.id.nav_terminal) {
+            val termFrag = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? TerminalFragment
+            if (termFrag != null) {
+                pendingPublicFallbackShell = false
+                if (autoFullscreen) {
+                    termFrag.enterFullscreenMode()
+                }
+                termFrag.startPublicFallbackShell()
+                return true
+            }
+        }
+        openTerminalTab(autoFullscreen = autoFullscreen)
+        return true
+    }
+
+    fun switchStreamingToFallbackShell(forceRelay: Boolean) {
+        val alive = !forceRelay &&
+            connectionManager.connectionState.value == ConnectionState.CONNECTED &&
+            !connectionManager.isConnectionStale()
+        if (alive) {
+            connectionManager.sendStreamEnable(false)
+            openTerminalTab(autoFullscreen = true)
+        } else {
+            if (isStreaming) {
+                exitStreaming()
+            }
+            openPublicFallbackShell(autoFullscreen = true)
+        }
+    }
+
+    fun openTerminalTab(autoFullscreen: Boolean = false) {
+        if (isStreaming) {
+            exitStreaming()
+        }
+        pendingTerminalFullscreen = autoFullscreen
+        if (bottomNav.selectedItemId == R.id.nav_terminal) {
+            val termFrag = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? TerminalFragment
+            if (autoFullscreen && termFrag != null) {
+                pendingTerminalFullscreen = false
+                termFrag.enterFullscreenMode()
+            }
+        } else {
+            bottomNav.selectedItemId = R.id.nav_terminal
+        }
     }
 
     fun startStreaming(config: ConnectionConfig, profileId: String? = activeProfileId) {
@@ -255,6 +380,10 @@ class MainActivity : AppCompatActivity() {
         if (isStreaming && streamFrag != null && streamFrag.handleHardwareKeyEvent(event)) {
             return true
         }
+        val termFrag = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? TerminalFragment
+        if (!isStreaming && termFrag != null && termFrag.handleHardwareKeyEvent(event)) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -263,18 +392,38 @@ class MainActivity : AppCompatActivity() {
         if (isStreaming && streamFrag != null && streamFrag.handleGenericMotion(ev)) {
             return true
         }
+        val termFrag = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? TerminalFragment
+        if (!isStreaming && termFrag != null && termFrag.handleGenericMotion(ev)) {
+            return true
+        }
         return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (isStreaming || isTerminalFullscreen)) {
+            setFullscreen(true)
+        }
         val streaming = supportFragmentManager.findFragmentByTag("STREAMING") as? StreamingFragment
         streaming?.onHostWindowFocusChanged(hasFocus)
     }
 
     override fun onBackPressed() {
         if (isStreaming) {
+            val streamFrag = supportFragmentManager.findFragmentByTag("STREAMING") as? StreamingFragment
+            if (streamFrag != null && streamFrag.handleBackPressed()) {
+                return
+            }
             exitStreaming()
+            return
+        }
+        if (isTerminalFullscreen) {
+            val termFrag = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? TerminalFragment
+            if (termFrag != null) {
+                termFrag.exitFullscreenMode()
+                return
+            }
+            setTerminalFullscreen(false)
             return
         }
         super.onBackPressed()
@@ -283,6 +432,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
+            publicShellClient.release()
             connectionManager.release()
         }
     }

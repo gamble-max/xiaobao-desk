@@ -280,11 +280,126 @@ func (c *Client) connectAndServe(ctx context.Context) (handedOff bool, err error
 }
 
 type punchOfferMsg struct {
-	Type         string   `json:"type"`
-	PunchID      string   `json:"punch_id"`
-	HostID       string   `json:"host_id"`
-	FromDeviceID string   `json:"from_device_id"`
-	Endpoints    []string `json:"endpoints"`
+	Type              string   `json:"type"`
+	PunchID           string   `json:"punch_id"`
+	HostID            string   `json:"host_id"`
+	FromDeviceID      string   `json:"from_device_id"`
+	Endpoints         []string `json:"endpoints"`
+	ClientObservedTCP string   `json:"client_observed_tcp"`
+	SamePublicIP      bool     `json:"same_public_ip"`
+}
+
+func (c *Client) reflectTCPPunchEndpoint(ctx context.Context, physIP4 net.IP, port4 int) string {
+	if physIP4 == nil || port4 <= 0 || c.cfg.HubAddr == "" {
+		return ""
+	}
+	reflectCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+
+	rawConn, err := netbind.DialSimultaneousTCP(reflectCtx, &net.TCPAddr{IP: physIP4, Port: port4}, c.cfg.HubAddr, 900*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	tlsCfg := security.NewPinnedClientTLSConfig(c.cfg.HubCertSHA256)
+	if host, _, err := net.SplitHostPort(c.cfg.HubAddr); err == nil && host != "" && net.ParseIP(host) == nil {
+		tlsCfg.ServerName = host
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	defer tlsConn.Close()
+	_ = tlsConn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+	if err := tlsConn.HandshakeContext(reflectCtx); err != nil {
+		return ""
+	}
+
+	fc := protocol.NewFrameConn(tlsConn)
+	f, err := fc.ReadFrame()
+	if err != nil || f.Channel != protocol.ChannelCTRL {
+		return ""
+	}
+	var ch protocol.ChallengeMsg
+	if err := json.Unmarshal(f.Payload, &ch); err != nil || ch.Type != "challenge" {
+		return ""
+	}
+
+	secret := c.cfg.HubAuthSecret
+	if secret == "" {
+		secret = c.cfg.HostPassword
+	}
+	authMsg := protocol.AuthMsg{
+		Type:     "auth",
+		DeviceID: c.cfg.HostID,
+		Role:     "host",
+		HMAC:     security.ComputeAuthHMAC(ch.Nonce, []byte(secret)),
+	}
+	if err := fc.WriteCTRL(authMsg); err != nil {
+		return ""
+	}
+
+	resp, err := fc.ReadFrame()
+	if err != nil || resp.Channel != protocol.ChannelCTRL {
+		return ""
+	}
+	var authOK struct {
+		Type         string `json:"type"`
+		ObservedAddr string `json:"observed_addr"`
+	}
+	if err := json.Unmarshal(resp.Payload, &authOK); err != nil || authOK.Type != "auth_ok" {
+		return ""
+	}
+
+	obs := strings.TrimSpace(authOK.ObservedAddr)
+	if obs == "" {
+		if err := fc.WriteCTRL(map[string]any{"type": "punch_reflect"}); err != nil {
+			return ""
+		}
+		rf, err := fc.ReadFrame()
+		if err != nil || rf.Channel != protocol.ChannelCTRL {
+			return ""
+		}
+		var reflectOK struct {
+			Type        string `json:"type"`
+			ObservedTCP string `json:"observed_tcp"`
+		}
+		if err := json.Unmarshal(rf.Payload, &reflectOK); err != nil || reflectOK.Type != "punch_reflect_ok" {
+			return ""
+		}
+		obs = strings.TrimSpace(reflectOK.ObservedTCP)
+	}
+
+	h, pStr, err := net.SplitHostPort(obs)
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(h)
+	p, err := strconv.Atoi(pStr)
+	if ip == nil || netbind.IsFakeOrUnusableEndpointIP(ip) || err != nil || p <= 0 || p > 65535 {
+		return ""
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(p))
+}
+
+func appendEndpointWithNATPrediction(dst []string, ep string, predictNext bool) []string {
+	ep = strings.TrimSpace(ep)
+	if ep == "" {
+		return dst
+	}
+	addUnique := func(s []string, cand string) []string {
+		for _, existing := range s {
+			if existing == cand {
+				return s
+			}
+		}
+		return append(s, cand)
+	}
+	dst = addUnique(dst, ep)
+	if predictNext {
+		if h, pStr, err := net.SplitHostPort(ep); err == nil {
+			if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p < 65535 {
+				dst = addUnique(dst, net.JoinHostPort(h, strconv.Itoa(p+1)))
+			}
+		}
+	}
+	return dst
 }
 
 func (c *Client) handlePunchOffer(ctx context.Context, fc *protocol.FrameConn, offer punchOfferMsg) {
@@ -304,6 +419,9 @@ func (c *Client) handlePunchOffer(ctx context.Context, fc *protocol.FrameConn, o
 		if p, err := netbind.ReserveEphemeralTCPPort(physIP4); err == nil && p > 0 {
 			port4 = p
 			punchEps = append(punchEps, net.JoinHostPort(physIP4.String(), strconv.Itoa(p)))
+			if reflectedTCP4 := c.reflectTCPPunchEndpoint(ctx, physIP4, port4); reflectedTCP4 != "" {
+				punchEps = appendEndpointWithNATPrediction(punchEps, reflectedTCP4, offer.SamePublicIP)
+			}
 		}
 	}
 	punchEps = append(punchEps, c.discoverEndpoints(ctx)...)
@@ -318,9 +436,13 @@ func (c *Client) handlePunchOffer(ctx context.Context, fc *protocol.FrameConn, o
 		log.Printf("[hubclient] write punch_answer failed (punch=%s): %v", offer.PunchID, err)
 		return
 	}
+
+	targetEps := append([]string(nil), offer.Endpoints...)
+	targetEps = appendEndpointWithNATPrediction(targetEps, offer.ClientObservedTCP, offer.SamePublicIP)
+
 	log.Printf("[hubclient] punch_offer (punch=%s) from=%s client_eps=%v -> host_punch_eps=%v",
-		offer.PunchID, offer.FromDeviceID, offer.Endpoints, punchEps[:minInt(2, len(punchEps))])
-	go c.executePunch(ctx, offer.PunchID, port6, port4, physIP6, physIP4, offer.Endpoints)
+		offer.PunchID, offer.FromDeviceID, targetEps, punchEps[:minInt(2, len(punchEps))])
+	go c.executePunch(ctx, offer.PunchID, port6, port4, physIP6, physIP4, targetEps)
 }
 
 func minInt(a, b int) int {
@@ -444,17 +566,29 @@ func (c *Client) executePunch(
 					acceptAndServe(conn, "rev-v6")
 				}
 			}(target)
-		} else if !isV6 && physIP4 != nil && port4 > 0 {
+		} else if !isV6 && physIP4 != nil {
+			if port4 > 0 {
+				wg.Add(1)
+				go func(dst string) {
+					defer wg.Done()
+					laddr := &net.TCPAddr{IP: physIP4, Port: port4}
+					for i := 0; i < 3 && !won.Load() && punchCtx.Err() == nil; i++ {
+						conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1000*time.Millisecond)
+						if err == nil {
+							acceptAndServe(conn, "sim-v4")
+							return
+						}
+					}
+				}(target)
+			}
+
 			wg.Add(1)
 			go func(dst string) {
 				defer wg.Done()
-				laddr := &net.TCPAddr{IP: physIP4, Port: port4}
-				for i := 0; i < 3 && !won.Load() && punchCtx.Err() == nil; i++ {
-					conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1000*time.Millisecond)
-					if err == nil {
-						acceptAndServe(conn, "sim-v4")
-						return
-					}
+				laddr := &net.TCPAddr{IP: nil, Port: 0}
+				conn, err := netbind.DialSimultaneousTCP(punchCtx, laddr, dst, 1200*time.Millisecond)
+				if err == nil {
+					acceptAndServe(conn, "rev-v4")
 				}
 			}(target)
 		}

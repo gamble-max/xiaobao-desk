@@ -72,23 +72,19 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	return Frame{Channel: ch, Payload: payload}, nil
 }
 
-// WriteFrame writes one `[1B ChannelID][4B BigEndian PayloadLen][PayloadBytes]` frame.
+// WriteFrame writes one `[1B ChannelID][4B BigEndian PayloadLen][PayloadBytes]` frame in a single write.
 func WriteFrame(w io.Writer, ch byte, payload []byte) error {
 	if len(payload) > MaxPayloadLen {
 		return fmt.Errorf("%w: %d bytes", ErrPayloadTooLarge, len(payload))
 	}
-	var hdr [5]byte
-	hdr[0] = ch
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
+	buf := make([]byte, 5+len(payload))
+	buf[0] = ch
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
 	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
+		copy(buf[5:], payload)
 	}
-	return nil
+	_, err := w.Write(buf)
+	return err
 }
 
 // FrameConn wraps an io.ReadWriteCloser with a write mutex for concurrent frame sending.
@@ -106,8 +102,21 @@ func (c *FrameConn) ReadFrame() (Frame, error) {
 }
 
 func (c *FrameConn) WriteFrame(ch byte, payload []byte) error {
+	return c.WriteFrameWithTimeout(ch, payload, 15*time.Second)
+}
+
+// WriteFrameWithTimeout writes a single frame under c.mu with a per-write deadline
+// that is always cleared before releasing the lock so subsequent writes never inherit
+// an expired deadline.
+func (c *FrameConn) WriteFrameWithTimeout(ch byte, payload []byte, timeout time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if nc, ok := c.rwc.(net.Conn); ok && timeout > 0 {
+		_ = nc.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() {
+			_ = nc.SetWriteDeadline(time.Time{})
+		}()
+	}
 	return WriteFrame(c.rwc, ch, payload)
 }
 
@@ -170,6 +179,7 @@ type AuthMsg struct {
 	Type     string `json:"type"`
 	DeviceID string `json:"device_id"`
 	Role     string `json:"role"`
+	Mode     string `json:"mode,omitempty"`
 	HMAC     string `json:"hmac"`
 	TOTP     string `json:"totp,omitempty"`
 }

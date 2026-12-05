@@ -3,7 +3,10 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"io"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestFrameRoundTrip(t *testing.T) {
@@ -47,5 +50,27 @@ func TestFileChunkEncodeDecode(t *testing.T) {
 	}
 	if gotID != id || gotOff != 4096 || !bytes.Equal(gotData, data) {
 		t.Fatalf("decoded mismatch: id=%s off=%d data=%q", gotID, gotOff, gotData)
+	}
+}
+
+func TestFrameConnWriteDeadlineClearedAfterTimeoutWrite(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	fc := NewFrameConn(c1)
+	go func() {
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+
+	if err := fc.WriteFrameWithTimeout(ChannelCTRL, []byte(`{"type":"ping"}`), 40*time.Millisecond); err != nil {
+		t.Fatalf("WriteFrameWithTimeout: %v", err)
+	}
+
+	// Wait longer than the first call's timeout; next WriteFrame must NOT fail with i/o timeout.
+	time.Sleep(120 * time.Millisecond)
+
+	if err := fc.WriteFrame(ChannelTERM, []byte{TermStdout, 'o', 'k'}); err != nil {
+		t.Fatalf("subsequent WriteFrame inherited expired deadline: %v", err)
 	}
 }

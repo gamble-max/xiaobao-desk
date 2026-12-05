@@ -94,7 +94,7 @@ func (s *Supervisor) SetClientSink(fc *protocol.FrameConn) {
 		cs = &clientSink{
 			fc:      fc,
 			prioCh:  make(chan protocol.Frame, 64),
-			videoCh: make(chan protocol.Frame, 32),
+			videoCh: make(chan protocol.Frame, 4),
 			stopCh:  make(chan struct{}),
 		}
 	}
@@ -129,7 +129,7 @@ func (s *Supervisor) EnsureClientSink(fc *protocol.FrameConn, curLease uint64) u
 	cs := &clientSink{
 		fc:      fc,
 		prioCh:  make(chan protocol.Frame, 64),
-		videoCh: make(chan protocol.Frame, 32),
+		videoCh: make(chan protocol.Frame, 4),
 		stopCh:  make(chan struct{}),
 	}
 	s.sink = cs
@@ -405,8 +405,7 @@ func (s *Supervisor) maybeRequestIDR() {
 
 func (s *Supervisor) runClientSender(cs *clientSink) {
 	writeFrame := func(frame protocol.Frame) bool {
-		_ = cs.fc.SetWriteDeadline(time.Now().Add(4 * time.Second))
-		if err := cs.fc.WriteFrame(frame.Channel, frame.Payload); err != nil {
+		if err := cs.fc.WriteFrameWithTimeout(frame.Channel, frame.Payload, 4*time.Second); err != nil {
 			log.Printf("[ipc] forward to client failed: %v", err)
 			_ = cs.fc.Close()
 			return false

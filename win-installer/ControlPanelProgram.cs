@@ -397,7 +397,7 @@ namespace XiaobaoDeskApp
             _hostLogPath = Path.Combine(_cfgDir, "host.log");
             _hubLogPath = Path.Combine(_cfgDir, "hub.log");
 
-            Text = "XiaobaoDesk 电脑端控制台 v2.0.5";
+            Text = "XiaobaoDesk 电脑端控制台 v2.0.6";
             ClientSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -460,7 +460,7 @@ namespace XiaobaoDeskApp
 
             var lblHeader = new Label
             {
-                Text = "XiaobaoDesk v2.0.5 零配置远程桌面与无线副屏控制台",
+                Text = "XiaobaoDesk v2.0.6 零配置远程桌面与无线副屏控制台",
                 Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
                 Location = new Point(18, 12),
@@ -1164,7 +1164,7 @@ namespace XiaobaoDeskApp
                 string msg = string.IsNullOrEmpty(cur)
                     ? "未检测到可用本机网卡地址，请检查 Wi-Fi / 以太网连接。"
                     : string.Format("已刷新本机地址（共 {0} 个），当前选用：\n{1}", _cbLocalAddrs.Items.Count, cur);
-                MessageBox.Show(msg, "XiaobaoDesk v2.0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(msg, "XiaobaoDesk v2.0.6", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -1712,7 +1712,7 @@ namespace XiaobaoDeskApp
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 string outFile = Path.Combine(desktop, string.Format("XiaobaoDesk-PC-log-{0}.txt", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
                 var sb = new StringBuilder();
-                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.5) =====");
+                sb.AppendLine("===== XiaobaoDesk Windows Diagnostic Report (v2.0.6) =====");
                 sb.AppendLine("GeneratedAt: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("OSVersion: " + Environment.OSVersion.VersionString);
                 sb.AppendLine("AppDir: " + _appDir);
@@ -1762,7 +1762,7 @@ namespace XiaobaoDeskApp
                     Process.Start("explorer.exe", string.Format("/select,\"{0}\"", outFile));
                 }
                 catch { }
-                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("诊断日志（已自动脱敏密码与密钥）已导出到桌面：\n" + outFile, "XiaobaoDesk v2.0.6", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

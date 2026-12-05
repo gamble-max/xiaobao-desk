@@ -1,122 +1,305 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/termRootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/xb_bg_primary"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:background="#070B12">
 
     <LinearLayout
+        android:id="@+id/llTermMainColumn"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginBottom="8dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
+        <!-- Normal Mode Header Bar (hidden in immersive fullscreen) -->
+        <LinearLayout
+            android:id="@+id/llTermNormalTopBar"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:background="#0E1420"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp">
+
+            <TextView
+                android:id="@+id/tvTermTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:singleLine="true"
+                android:text="PowerShell · 120×36"
+                android:textColor="@color/xb_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTermFontDown"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="A-"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnTermFontUp"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="A+"
+                android:textColor="@color/xb_text_secondary"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTermClear"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="清屏"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTermOpen"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="重连"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTermRelayFallback"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="公共保底"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTermFullscreen"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
+                android:text="全屏"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- Error / Host Disabled Banner -->
         <TextView
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/title_terminal"
-            android:textColor="@color/xb_primary"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTermCtrlC"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:layout_marginEnd="6dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="10dp"
-            android:text="Ctrl+C"
-            android:textSize="11sp" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTermClear"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:layout_marginEnd="6dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="10dp"
-            android:text="Clear"
-            android:textSize="11sp" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTermOpen"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="0dp"
-            android:paddingHorizontal="10dp"
-            android:text="Open Shell"
-            android:textSize="11sp" />
-    </LinearLayout>
-
-    <TextView
-        android:id="@+id/tvTermNoticeBanner"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginBottom="8dp"
-        android:background="#451A03"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="10dp"
-        android:text="电脑没有开启远程终端，请在电脑客户端设置中开启"
-        android:textColor="#FEF3C7"
-        android:textSize="13sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
-
-    <ScrollView
-        android:id="@+id/svTerminalOutput"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:background="#05080E"
-        android:padding="10dp">
-
-        <TextView
-            android:id="@+id/tvTerminalOutput"
+            android:id="@+id/tvTermNoticeBanner"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:fontFamily="monospace"
-            android:text="PowerShell ready. Connect to host and tap Open Shell.\n"
-            android:textColor="#E2E8F0"
-            android:textIsSelectable="true"
-            android:textSize="12sp" />
-    </ScrollView>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <EditText
-            android:id="@+id/etTerminalInput"
-            android:layout_width="0dp"
-            android:layout_height="44dp"
-            android:layout_marginEnd="8dp"
-            android:layout_weight="1"
-            android:background="@color/xb_bg_surface_elevated"
-            android:fontFamily="monospace"
-            android:hint="@string/hint_terminal_cmd"
-            android:imeOptions="actionSend"
-            android:inputType="textNoSuggestions"
+            android:background="#451A03"
             android:paddingHorizontal="12dp"
-            android:singleLine="true"
-            android:textColor="@color/xb_text_primary"
-            android:textColorHint="@color/xb_text_muted"
-            android:textSize="13sp" />
+            android:paddingVertical="8dp"
+            android:text="电脑没有开启远程终端，请在电脑客户端设置中开启"
+            android:textColor="#FEF3C7"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTerminalSend"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:text="@string/btn_send" />
+        <!-- Terminal Viewport -->
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <com.xiaobao.desk.ui.TerminalCanvasView
+                android:id="@+id/termCanvasView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+        </FrameLayout>
+
+        <!-- Termux-Style Slim Quick-Key Bar -->
+        <LinearLayout
+            android:id="@+id/llTermQuickKeys"
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:background="#0E1420"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="4dp">
+
+            <HorizontalScrollView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/llTermQuickKeyRow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <Button
+                android:id="@+id/btnTermHideQuickKeys"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="收起"
+                android:textColor="@color/xb_text_muted"
+                android:textSize="11sp" />
+        </LinearLayout>
     </LinearLayout>
 
-</LinearLayout>
+    <!-- Fullscreen Floating HUD Pill (Top-Right) -->
+    <LinearLayout
+        android:id="@+id/llTermFsHud"
+        android:layout_width="wrap_content"
+        android:layout_height="34dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="12dp"
+        android:alpha="0.88"
+        android:background="@drawable/bg_floating_pill"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="8dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvTermFsSize"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:fontFamily="monospace"
+            android:text="120×36"
+            android:textColor="@color/xb_success"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsFontDown"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="5dp"
+            android:text="A-"
+            android:textColor="@color/xb_text_primary"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsFontUp"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="5dp"
+            android:text="A+"
+            android:textColor="@color/xb_text_primary"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsReconnect"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:text="重连"
+            android:textColor="@color/xb_primary"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsRelayFallback"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:text="公共保底"
+            android:textColor="@color/xb_success"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsExit"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:text="退出全屏"
+            android:textColor="@color/xb_warning"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnTermFsCollapse"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="5dp"
+            android:text="收起"
+            android:textColor="@color/xb_text_muted"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Fullscreen Collapsed Mini Expand Pill -->
+    <Button
+        android:id="@+id/btnTermFsMiniExpand"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="42dp"
+        android:layout_height="26dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="10dp"
+        android:alpha="0.58"
+        android:background="@drawable/bg_floating_pill"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:padding="0dp"
+        android:text="•••"
+        android:textColor="@color/xb_text_primary"
+        android:textSize="11sp"
+        android:visibility="gone" />
+
+    <!-- Re-show Quick Keys Floating Chip (when quick bar collapsed) -->
+    <Button
+        android:id="@+id/btnTermShowQuickKeys"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="38dp"
+        android:layout_height="28dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="10dp"
+        android:layout_marginBottom="10dp"
+        android:alpha="0.68"
+        android:background="@drawable/bg_floating_pill"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:padding="0dp"
+        android:text="⌨"
+        android:textColor="@color/xb_text_primary"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
+</FrameLayout>

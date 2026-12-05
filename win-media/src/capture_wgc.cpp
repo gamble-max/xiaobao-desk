@@ -40,6 +40,7 @@ struct CaptureWgc::Impl {
     uint32_t width = 0;
     uint32_t height = 0;
     bool has_frame = false;
+    bool cursor_capture_enabled = true;
 
     bool create_cached_texture(uint32_t w, uint32_t h, std::string& err) {
         if (!d3d_dev || w == 0 || h == 0) {
@@ -111,6 +112,16 @@ CaptureWgc::~CaptureWgc() {
 void CaptureWgc::Shutdown() {
     if (impl_) {
         impl_->cleanup();
+    }
+}
+
+void CaptureWgc::SetCursorCaptureEnabled(bool enabled) {
+    if (!impl_) return;
+    impl_->cursor_capture_enabled = enabled;
+    if (impl_->session) {
+        try {
+            impl_->session.IsCursorCaptureEnabled(enabled);
+        } catch (...) {}
     }
 }
 
@@ -222,7 +233,7 @@ bool CaptureWgc::Init(ID3D11Device* d3d_dev, HMONITOR hmon, uint32_t width, uint
 
         impl_->session = impl_->frame_pool.CreateCaptureSession(impl_->item);
         try {
-            impl_->session.IsCursorCaptureEnabled(true);
+            impl_->session.IsCursorCaptureEnabled(impl_->cursor_capture_enabled);
         } catch (...) {}
         try {
             impl_->session.IsBorderRequired(false);
@@ -276,9 +287,6 @@ int CaptureWgc::AcquireFrame(uint32_t timeout_ms,
         if (!latest) {
             io_w = impl_->width;
             io_h = impl_->height;
-            if (impl_->has_frame && out_bgra) {
-                *out_bgra = impl_->cached_bgra.Get();
-            }
             return 0;
         }
 

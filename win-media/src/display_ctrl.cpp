@@ -36,7 +36,7 @@ std::vector<DEVMODEW> enumerateRawModes(const std::wstring& devName) {
         if (!EnumDisplaySettingsExW(devName.c_str(), i, &dm, 0)) {
             break;
         }
-        if (dm.dmBitsPerPel == 32 && dm.dmPelsWidth >= 1024 && dm.dmPelsHeight >= 600) {
+        if (dm.dmBitsPerPel == 32 && dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
             raw.push_back(dm);
         }
     }
@@ -347,6 +347,152 @@ bool DisplayCtrl::Apply(int req_w, int req_h, int req_scale, bool match_aspect, 
         dpi_modified_ = true;
     }
 
+    return true;
+}
+
+bool DisplayCtrl::ApplyRatioClarity(double target_aspect, int target_height, bool restore_orig_ratio,
+                                     uint32_t& out_w, uint32_t& out_h, std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::wstring devName;
+    DEVMODEW curDm{};
+    int curScale = 100;
+    std::vector<DisplayModeInfo> modes;
+    std::vector<int> scales;
+    if (!queryPrimaryInfoUnlocked(devName, curDm, curScale, modes, scales)) {
+        err = "Primary display not found";
+        return false;
+    }
+
+    if (!modified_) {
+        orig_dev_ = devName;
+        orig_dm_ = curDm;
+        orig_scale_ = curScale;
+    }
+
+    out_w = curDm.dmPelsWidth;
+    out_h = curDm.dmPelsHeight;
+    if (modes.empty()) {
+        return true;
+    }
+
+    double effAspect = target_aspect;
+    if (restore_orig_ratio && orig_dm_.dmPelsHeight > 0) {
+        effAspect = static_cast<double>(orig_dm_.dmPelsWidth) / static_cast<double>(orig_dm_.dmPelsHeight);
+    } else if (effAspect <= 0.5 && curDm.dmPelsHeight > 0) {
+        effAspect = static_cast<double>(curDm.dmPelsWidth) / static_cast<double>(curDm.dmPelsHeight);
+    }
+
+    double minDiff = 1e9;
+    for (const auto& m : modes) {
+        if (m.h == 0) continue;
+        double ma = static_cast<double>(m.w) / static_cast<double>(m.h);
+        double d = std::fabs(ma - effAspect);
+        if (d < minDiff) {
+            minDiff = d;
+        }
+    }
+
+    std::vector<DisplayModeInfo> candidates;
+    for (const auto& m : modes) {
+        if (m.h == 0) continue;
+        double ma = static_cast<double>(m.w) / static_cast<double>(m.h);
+        if (std::fabs(ma - effAspect) <= minDiff + 0.035) {
+            candidates.push_back(m);
+        }
+    }
+    if (candidates.empty()) {
+        candidates = modes;
+    }
+
+    const DisplayModeInfo* best = nullptr;
+    if (target_height <= 0) {
+        if (restore_orig_ratio) {
+            for (const auto& m : candidates) {
+                if (m.w == orig_dm_.dmPelsWidth && m.h == orig_dm_.dmPelsHeight) {
+                    best = &m;
+                    break;
+                }
+            }
+        }
+        if (!best) {
+            uint64_t bestFitArea = 0;
+            for (const auto& m : candidates) {
+                if (m.w <= 2560 && m.h <= 1600) {
+                    uint64_t area = static_cast<uint64_t>(m.w) * m.h;
+                    if (!best || area > bestFitArea || (area == bestFitArea && m.hz > best->hz)) {
+                        best = &m;
+                        bestFitArea = area;
+                    }
+                }
+            }
+        }
+        if (!best) {
+            uint64_t minArea = UINT64_MAX;
+            for (const auto& m : candidates) {
+                uint64_t area = static_cast<uint64_t>(m.w) * m.h;
+                if (!best || area < minArea || (area == minArea && m.hz > best->hz)) {
+                    best = &m;
+                    minArea = area;
+                }
+            }
+        }
+    } else {
+        int bestDist = 1000000;
+        for (const auto& m : candidates) {
+            int mh = static_cast<int>(m.h);
+            int dist = std::abs(mh - target_height);
+            bool better = false;
+            if (!best || dist < bestDist) {
+                better = true;
+            } else if (dist == bestDist) {
+                bool curGe = (mh >= target_height);
+                bool bestGe = (static_cast<int>(best->h) >= target_height);
+                if (curGe != bestGe) {
+                    better = curGe;
+                } else if (m.hz != best->hz) {
+                    better = (m.hz > best->hz);
+                }
+            }
+            if (better) {
+                best = &m;
+                bestDist = dist;
+            }
+        }
+    }
+
+    if (!best) {
+        return true;
+    }
+
+    if (best->w != curDm.dmPelsWidth || best->h != curDm.dmPelsHeight) {
+        DEVMODEW targetDm{};
+        if (!pickBestNativeDevMode(devName, best->w, best->h, curDm.dmDisplayFrequency, targetDm)) {
+            err = "Unsupported resolution on primary display";
+            return false;
+        }
+        targetDm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        LONG testRc = ChangeDisplaySettingsExW(devName.c_str(), &targetDm, nullptr, CDS_TEST, nullptr);
+        if (testRc != DISP_CHANGE_SUCCESSFUL) {
+            err = "Display mode test rejected by driver";
+            return false;
+        }
+        LONG applyRc = ChangeDisplaySettingsExW(devName.c_str(), &targetDm, nullptr, 0, nullptr);
+        if (applyRc != DISP_CHANGE_SUCCESSFUL) {
+            err = "Failed to switch display resolution";
+            return false;
+        }
+        if (best->w == orig_dm_.dmPelsWidth && best->h == orig_dm_.dmPelsHeight) {
+            res_modified_ = false;
+            modified_ = dpi_modified_;
+        } else {
+            modified_ = true;
+            res_modified_ = true;
+        }
+        Sleep(120);
+    }
+
+    out_w = best->w;
+    out_h = best->h;
     return true;
 }
 

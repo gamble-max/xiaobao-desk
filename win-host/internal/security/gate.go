@@ -135,10 +135,16 @@ func (p StaticPolicy) IsStrictAllowlist() bool        { return p.StrictAllowlist
 
 // AuthenticateClient runs the PROTOCOL.md Section 3 challenge-response + TOTP + allowlist gate.
 func AuthenticateClient(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy) (sessionID, deviceID string, err error) {
+	sessionID, deviceID, _, err = AuthenticateClientWithMode(conn, fc, policy)
+	return sessionID, deviceID, err
+}
+
+// AuthenticateClientWithMode runs the challenge-response + TOTP + allowlist gate and returns the client mode (e.g. "terminal").
+func AuthenticateClientWithMode(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy) (sessionID, deviceID, mode string, err error) {
 	remoteIP := extractConnRemoteIP(conn)
 	if hostAuthLimiter.isBlocked(remoteIP, time.Now()) {
 		_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "too many failed attempts, retry later"})
-		return "", "", errors.New("auth: rate limited")
+		return "", "", "", errors.New("auth: rate limited")
 	}
 
 	if conn != nil {
@@ -148,7 +154,7 @@ func AuthenticateClient(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy
 
 	nonce, err := RandomHex(32)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	totpReq := policy.IsTOTPRequired() && policy.GetTOTPSecret() != ""
 	if err := fc.WriteCTRL(protocol.ChallengeMsg{
@@ -156,18 +162,18 @@ func AuthenticateClient(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy
 		Nonce:        nonce,
 		TOTPRequired: totpReq,
 	}); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	var auth protocol.AuthMsg
 	for {
 		frame, err := fc.ReadFrame()
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		if frame.Channel != protocol.ChannelCTRL {
 			_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "expected CTRL channel"})
-			return "", "", errors.New("auth: expected CTRL channel")
+			return "", "", "", errors.New("auth: expected CTRL channel")
 		}
 		var env protocol.CtrlEnvelope
 		if err := json.Unmarshal(frame.Payload, &env); err == nil && env.Type == "hello" {
@@ -176,7 +182,7 @@ func AuthenticateClient(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy
 		if err := json.Unmarshal(frame.Payload, &auth); err != nil || auth.Type != "auth" {
 			hostAuthLimiter.recordFailure(remoteIP, time.Now())
 			_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "invalid auth message"})
-			return "", "", errors.New("auth: invalid auth message")
+			return "", "", "", errors.New("auth: invalid auth message")
 		}
 		break
 	}
@@ -184,33 +190,33 @@ func AuthenticateClient(conn net.Conn, fc *protocol.FrameConn, policy AuthPolicy
 	if !IsDeviceAllowed(auth.DeviceID, policy.GetAllowedDeviceIDs(), policy.IsStrictAllowlist()) {
 		hostAuthLimiter.recordFailure(remoteIP, time.Now())
 		_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "device_id not allowed"})
-		return "", "", fmt.Errorf("auth: device_id %q not allowed", auth.DeviceID)
+		return "", "", "", fmt.Errorf("auth: device_id %q not allowed", auth.DeviceID)
 	}
 
 	if !VerifyAuthHMAC(nonce, auth.HMAC, policy.CandidateAuthSecrets()...) {
 		hostAuthLimiter.recordFailure(remoteIP, time.Now())
 		_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "invalid credentials"})
-		return "", "", errors.New("auth: invalid HMAC")
+		return "", "", "", errors.New("auth: invalid HMAC")
 	}
 
 	if totpReq {
 		if !VerifyTOTP(policy.GetTOTPSecret(), auth.TOTP, time.Now(), 1) {
 			hostAuthLimiter.recordFailure(remoteIP, time.Now())
 			_ = fc.WriteCTRL(protocol.AuthErrMsg{Type: "auth_err", Reason: "invalid totp"})
-			return "", "", errors.New("auth: invalid TOTP")
+			return "", "", "", errors.New("auth: invalid TOTP")
 		}
 	}
 
 	hostAuthLimiter.reset(remoteIP)
 	sessionID, err = RandomUUIDv4()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if err := fc.WriteCTRL(protocol.AuthOKMsg{
 		Type:      "auth_ok",
 		SessionID: sessionID,
 	}); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return sessionID, auth.DeviceID, nil
+	return sessionID, auth.DeviceID, auth.Mode, nil
 }

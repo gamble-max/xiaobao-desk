@@ -41,14 +41,19 @@ type UDPSessionRegistrar interface {
 func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config, sup *ipc.Supervisor, udpReg UDPSessionRegistrar, source string) {
 	defer fc.Close()
 
-	sessionID, deviceID, err := security.AuthenticateClient(conn, fc, cfgPolicy{cfg: cfg})
+	sessionID, deviceID, mode, err := security.AuthenticateClientWithMode(conn, fc, cfgPolicy{cfg: cfg})
 	if err != nil {
 		log.Printf("[session] auth failed (%s): %v", source, err)
 		return
 	}
-	log.Printf("[session] authenticated (%s) device=%s session=%s", source, deviceID, sessionID)
+	terminalOnly := (mode == "terminal")
+	if mode != "" {
+		log.Printf("[session] authenticated (%s, mode=%s) device=%s session=%s", source, mode, deviceID, sessionID)
+	} else {
+		log.Printf("[session] authenticated (%s) device=%s session=%s", source, deviceID, sessionID)
+	}
 
-	if udpReg != nil {
+	if udpReg != nil && !terminalOnly {
 		var sidBuf [8]byte
 		key := make([]byte, 32)
 		if _, err := rand.Read(sidBuf[:]); err == nil {
@@ -77,17 +82,20 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 	var lease uint64
 	sessionAutoLock := cfg.AutoLockOnDisconnect
 	if sup != nil {
-		lease = sup.AcquireSession()
-		sup.SetClientSink(fc)
-		_ = sup.SendCTRL(map[string]any{"type": "view_only", "enable": false})
-		_ = sup.SendCTRL(map[string]any{"type": "preserve_cursor", "enable": false})
-		_ = sup.SendCTRL(map[string]any{"type": "idr"})
+		if !terminalOnly {
+			lease = sup.AcquireSession()
+			sup.SetClientSink(fc)
+			_ = sup.SendCTRL(map[string]any{"type": "view_only", "enable": false})
+			_ = sup.SendCTRL(map[string]any{"type": "preserve_cursor", "enable": false})
+			_ = sup.SendCTRL(map[string]any{"type": "idr"})
+		}
 		defer func() {
-			if !sup.ReleaseSession(lease) {
+			if lease == 0 || !sup.ReleaseSession(lease) {
 				return
 			}
 			_ = sup.SendCTRL(map[string]any{"type": "view_only", "enable": false})
 			_ = sup.SendCTRL(map[string]any{"type": "preserve_cursor", "enable": false})
+			_ = sup.SendCTRL(map[string]any{"type": "client_cursor", "enable": false})
 			_ = sup.SendCTRL(map[string]any{"type": "stream_enable", "enable": true})
 			_ = sup.SendCTRL(map[string]any{"type": "mute_host", "enable": false})
 			if sessionAutoLock {
@@ -101,7 +109,7 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 				}
 			}()
 		}()
-	} else {
+	} else if !terminalOnly {
 		defer func() {
 			go func() {
 				time.Sleep(400 * time.Millisecond)
@@ -126,7 +134,7 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 
 	for {
 		if conn != nil {
-			_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		}
 		frame, err := fc.ReadFrame()
 		if err != nil {
@@ -144,7 +152,9 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 			case "ping":
 				var pingMsg protocol.PingPongMsg
 				_ = json.Unmarshal(frame.Payload, &pingMsg)
-				_ = fc.WriteCTRL(protocol.PingPongMsg{Type: "pong", Ts: pingMsg.Ts})
+				if err := fc.WriteCTRL(protocol.PingPongMsg{Type: "pong", Ts: pingMsg.Ts}); err != nil {
+					log.Printf("[session] pong write failed (%s, session=%s): %v", source, sessionID, err)
+				}
 			case "auto_lock":
 				var al struct {
 					Enable bool `json:"enable"`
@@ -152,9 +162,25 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 				if json.Unmarshal(frame.Payload, &al) == nil {
 					sessionAutoLock = al.Enable
 				}
-			case "set_encoder", "set_superscreen", "mute_host", "view_only", "preserve_cursor", "client_cursor", "desktop_action", "display_config", "host_action", "unlock_host", "clipboard", "stream_enable", "privacy_screen", "request_keyframe", "idr":
+			case "stream_enable":
 				if sup != nil {
-					if env.Type == "stream_enable" || env.Type == "set_encoder" || env.Type == "request_keyframe" || env.Type == "idr" {
+					var se struct {
+						Enable bool `json:"enable"`
+					}
+					if json.Unmarshal(frame.Payload, &se) == nil && !se.Enable {
+						_ = sup.SendToMedia(protocol.ChannelCTRL, frame.Payload)
+						if lease != 0 {
+							sup.ReleaseSession(lease)
+							lease = 0
+						}
+					} else {
+						lease = sup.EnsureClientSink(fc, lease)
+						_ = sup.SendToMedia(protocol.ChannelCTRL, frame.Payload)
+					}
+				}
+			case "set_encoder", "set_superscreen", "mute_host", "view_only", "preserve_cursor", "client_cursor", "desktop_action", "display_config", "host_action", "unlock_host", "clipboard", "privacy_screen", "request_keyframe", "idr":
+				if sup != nil {
+					if env.Type == "set_encoder" || env.Type == "request_keyframe" || env.Type == "idr" {
 						lease = sup.EnsureClientSink(fc, lease)
 					}
 					_ = sup.SendToMedia(protocol.ChannelCTRL, frame.Payload)
@@ -189,19 +215,32 @@ func HandleConnection(conn net.Conn, fc *protocol.FrameConn, cfg *config.Config,
 				}
 				newPTY, err := term.StartPowerShell(sz.Cols, sz.Rows, fc)
 				if err != nil {
-					log.Printf("[term] ConPTY start failed: %v", err)
+					log.Printf("[term] ConPTY start failed (%s): %v", sessionID, err)
 					_ = fc.WriteSubcmdBytes(protocol.ChannelTERM, protocol.TermStdout, []byte("\r\n[ConPTY error: "+err.Error()+"]\r\n"))
 				} else {
 					pty = newPTY
+					log.Printf("[term] ConPTY started (%dx%d, session=%s)", sz.Cols, sz.Rows, sessionID)
 				}
 				termMu.Unlock()
 
 			case protocol.TermStdin:
 				termMu.Lock()
 				cur := pty
+				if cur == nil {
+					newPTY, err := term.StartPowerShell(120, 36, fc)
+					if err != nil {
+						log.Printf("[term] ConPTY auto-start on stdin failed (%s): %v", sessionID, err)
+					} else {
+						pty = newPTY
+						cur = newPTY
+						log.Printf("[term] ConPTY auto-started on stdin (120x36, session=%s)", sessionID)
+					}
+				}
 				termMu.Unlock()
 				if cur != nil {
-					_ = cur.WriteStdin(body)
+					if err := cur.WriteStdin(body); err != nil {
+						log.Printf("[term] WriteStdin failed (%s): %v", sessionID, err)
+					}
 				}
 
 			case protocol.TermResize:

@@ -18,6 +18,7 @@ public:
 
     bool Init(ID3D11Device* d3d_dev, HMONITOR hmon, uint32_t width, uint32_t height, std::string& err);
     void Shutdown();
+    void SetCursorCaptureEnabled(bool enabled);
 
     // Returns: 1 = new frame, 0 = timeout (cached frame valid if HasFrame()), -1 = error
     int AcquireFrame(uint32_t timeout_ms,

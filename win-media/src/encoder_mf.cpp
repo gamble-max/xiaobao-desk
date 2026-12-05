@@ -266,8 +266,12 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     MFSetAttributeSize(out_mt.Get(), MF_MT_FRAME_SIZE, width_, height_);
     MFSetAttributeRatio(out_mt.Get(), MF_MT_FRAME_RATE, fps_, 1);
     out_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    out_mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    out_mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    out_mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    out_mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     if (codec_ == VideoCodec::H264) {
-        out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
         out_mt->SetUINT32(MF_MT_MPEG2_LEVEL,
             (fps_ > 60 || width_ > 1920) ? eAVEncH264VLevel5_2 : eAVEncH264VLevel5_1);
     } else {
@@ -275,6 +279,10 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     }
 
     HRESULT out_hr = mft->SetOutputType(0, out_mt.Get(), 0);
+    if (FAILED(out_hr) && codec_ == VideoCodec::H264) {
+        out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        out_hr = mft->SetOutputType(0, out_mt.Get(), 0);
+    }
     if (FAILED(out_hr) && codec_ == VideoCodec::H264) {
         out_mt->DeleteItem(MF_MT_MPEG2_LEVEL);
         out_hr = mft->SetOutputType(0, out_mt.Get(), 0);
@@ -292,6 +300,10 @@ bool EncoderMf::try_init_mft(IMFActivate* activate, ID3D11Device* d3d11_dev, boo
     MFSetAttributeSize(in_mt.Get(), MF_MT_FRAME_SIZE, width_, height_);
     MFSetAttributeRatio(in_mt.Get(), MF_MT_FRAME_RATE, fps_, 1);
     in_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    in_mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    in_mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    in_mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    in_mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
 
     HRESULT in_hr = mft->SetInputType(0, in_mt.Get(), 0);
     if (FAILED(in_hr)) {

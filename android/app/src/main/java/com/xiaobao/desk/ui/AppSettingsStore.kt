@@ -44,7 +44,7 @@ class AppSettingsStore(context: Context) {
             defaultVirtualMouse = touchMode == "trackpad",
             defaultTouchMode = touchMode,
             defaultResolution = normalizeResolutionTier(prefs.getString("v6_defaultResolution", "720p") ?: "720p"),
-            localDynamicCursor = false,
+            localDynamicCursor = prefs.getBoolean("v8_localDynamicCursor", false),
             defaultFps = prefs.getInt("v6_defaultFps", 30).coerceIn(30, 200),
             defaultCodec = prefs.getString("v3_defaultCodec", "h264") ?: "h264",
             defaultBitrateMbps = prefs.getInt("v3_defaultBitrateMbps", 6).coerceIn(2, 32),
@@ -72,7 +72,7 @@ class AppSettingsStore(context: Context) {
             .putBoolean("defaultVirtualMouse", touchMode == "trackpad")
             .putString("v6_defaultTouchMode", touchMode)
             .putString("v6_defaultResolution", resolution)
-            .putBoolean("v5_localDynamicCursor", false)
+            .putBoolean("v8_localDynamicCursor", s.localDynamicCursor)
             .putInt("v6_defaultFps", s.defaultFps.coerceIn(30, 200))
             .putString("v3_defaultCodec", s.defaultCodec)
             .putInt("v3_defaultBitrateMbps", s.defaultBitrateMbps.coerceIn(2, 32))

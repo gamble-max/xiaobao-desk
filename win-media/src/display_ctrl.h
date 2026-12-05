@@ -24,6 +24,8 @@ public:
 
     std::string QueryStateJson();
     bool Apply(int req_w, int req_h, int req_scale, bool match_aspect, double aspect, std::string& err);
+    bool ApplyRatioClarity(double target_aspect, int target_height, bool restore_orig_ratio,
+                           uint32_t& out_w, uint32_t& out_h, std::string& err);
     bool Restore();
 
 private:

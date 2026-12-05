@@ -22,6 +22,8 @@ class VirtualCursorView @JvmOverloads constructor(
     private var cursorBitmap: Bitmap? = null
     private var hotX = 0
     private var hotY = 0
+    private var hostDesktopW = 1920
+    private var hostDesktopH = 1080
     private val dstRect = RectF()
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
@@ -43,6 +45,21 @@ class VirtualCursorView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun setCursorVisible(visible: Boolean) {
+        if (cursorVisible != visible) {
+            cursorVisible = visible
+            invalidate()
+        }
+    }
+
+    fun setHostDesktopSize(w: Int, h: Int) {
+        if (w > 0 && h > 0) {
+            hostDesktopW = w
+            hostDesktopH = h
+            invalidate()
+        }
+    }
+
     fun setCursorShape(shape: CursorShapeState) {
         cursorVisible = shape.visible
         if (shape.bitmap != null) {
@@ -60,7 +77,11 @@ class VirtualCursorView @JvmOverloads constructor(
         val y = normY * height
         val bmp = cursorBitmap
         if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-            val scale = (resources.displayMetrics.density * 0.55f).coerceIn(0.6f, 1.5f)
+            val scale = if (width > 0) {
+                (width.toFloat() / hostDesktopW.coerceAtLeast(640).toFloat()).coerceIn(0.45f, 2.2f)
+            } else {
+                resources.displayMetrics.density * 0.55f
+            }
             val left = x - hotX * scale
             val top = y - hotY * scale
             dstRect.set(left, top, left + bmp.width * scale, top + bmp.height * scale)

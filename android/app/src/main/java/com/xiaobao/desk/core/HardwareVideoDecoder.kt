@@ -3,6 +3,7 @@ package com.xiaobao.desk.core
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 
 class HardwareVideoDecoder {
     private val tag = "HardwareVideoDecoder"
@@ -19,10 +21,15 @@ class HardwareVideoDecoder {
     val videoSizeFlow: StateFlow<Pair<Int, Int>> = _videoSizeFlow.asStateFlow()
 
     private var codec: MediaCodec? = null
+    private var outputThread: Thread? = null
+    private val codecGen = AtomicLong(0L)
     private var surface: Surface? = null
     private var currentMime: String = ""
+    @Volatile
     private var currentWidth: Int = 1920
+    @Volatile
     private var currentHeight: Int = 1080
+    @Volatile
     private var hasStreamDimensions = false
     private var csdBuffer: ByteArray? = null
     private var lastKeyframeBytes: ByteArray? = null
@@ -56,7 +63,6 @@ class HardwareVideoDecoder {
                 val cachedKey = lastKeyframeBytes
                 if (configured && cachedKey != null && cachedKey.isNotEmpty()) {
                     queueInputLocked(lastKeyframePtsUs, cachedKey, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                    drainOutputLocked()
                 }
             }
         }
@@ -117,9 +123,6 @@ class HardwareVideoDecoder {
             if (pictureBytes != null && pictureBytes.isNotEmpty()) {
                 val mcFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 queueInputLocked(ptsUs, pictureBytes, mcFlags)
-                drainOutputLocked()
-            } else {
-                drainOutputLocked()
             }
         }
     }
@@ -138,9 +141,11 @@ class HardwareVideoDecoder {
                 val fallbackFmt = buildVideoFormat(mime, initW, initH, csd, allowLowLatency = false)
                 mc.configure(fallbackFmt, targetSurface, null, 0)
             }
+            val gen = codecGen.incrementAndGet()
             mc.start()
             codec = mc
             configured = true
+            startOutputDrainThreadLocked(mc, gen)
         } catch (e: Exception) {
             Log.e(tag, "Failed to init MediaCodec for $mime", e)
             releaseCodecLocked()
@@ -188,55 +193,96 @@ class HardwareVideoDecoder {
         }
     }
 
-    private fun drainOutputLocked() {
-        val mc = codec ?: return
-        val info = MediaCodec.BufferInfo()
-        try {
-            var latestIdx = -1
-            while (true) {
-                val outIdx = mc.dequeueOutputBuffer(info, 0L)
-                when {
-                    outIdx >= 0 -> {
-                        if (latestIdx >= 0) {
-                            mc.releaseOutputBuffer(latestIdx, false)
+    private fun startOutputDrainThreadLocked(mc: MediaCodec, gen: Long) {
+        val t = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            val info = MediaCodec.BufferInfo()
+            try {
+                while (codecGen.get() == gen && !Thread.currentThread().isInterrupted) {
+                    val firstIdx = mc.dequeueOutputBuffer(info, 10_000L)
+                    if (codecGen.get() != gen) {
+                        if (firstIdx >= 0) {
+                            runCatching { mc.releaseOutputBuffer(firstIdx, false) }
                         }
-                        latestIdx = outIdx
+                        break
                     }
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = mc.outputFormat
-                        Log.d(tag, "Decoder output format changed: $fmt")
-                        val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else 0
-                        val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
-                        if (w > 0 && h > 0) {
-                            currentWidth = w
-                            currentHeight = h
-                            hasStreamDimensions = true
-                            _videoSizeFlow.value = w to h
+                    when {
+                        firstIdx >= 0 -> {
+                            var latestIdx = firstIdx
+                            while (codecGen.get() == gen) {
+                                val nextIdx = mc.dequeueOutputBuffer(info, 0L)
+                                if (nextIdx >= 0) {
+                                    mc.releaseOutputBuffer(latestIdx, false)
+                                    latestIdx = nextIdx
+                                } else if (nextIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                    handleOutputFormatChanged(mc.outputFormat)
+                                } else {
+                                    break
+                                }
+                            }
+                            if (codecGen.get() == gen) {
+                                mc.releaseOutputBuffer(latestIdx, true)
+                            } else {
+                                runCatching { mc.releaseOutputBuffer(latestIdx, false) }
+                            }
+                        }
+                        firstIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            handleOutputFormatChanged(mc.outputFormat)
                         }
                     }
-                    else -> break
+                }
+            } catch (e: Exception) {
+                if (codecGen.get() == gen && e !is InterruptedException) {
+                    Log.w(tag, "Output drain error: ${e.message}")
                 }
             }
-            if (latestIdx >= 0) {
-                mc.releaseOutputBuffer(latestIdx, true)
+        }, "XbVideoDrain-$gen")
+        t.isDaemon = true
+        outputThread = t
+        t.start()
+    }
+
+    private fun handleOutputFormatChanged(fmt: MediaFormat) {
+        Log.d(tag, "Decoder output format changed: $fmt")
+        var w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else 0
+        var h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        if (fmt.containsKey("crop-left") && fmt.containsKey("crop-right") &&
+            fmt.containsKey("crop-top") && fmt.containsKey("crop-bottom")
+        ) {
+            val cropW = fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+            val cropH = fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+            if (cropW > 0 && cropH > 0) {
+                w = cropW
+                h = cropH
             }
-        } catch (e: Exception) {
-            Log.w(tag, "drainOutput error", e)
-            releaseCodecLocked()
+        }
+        if (w > 0 && h > 0) {
+            currentWidth = w
+            currentHeight = h
+            hasStreamDimensions = true
+            _videoSizeFlow.value = w to h
         }
     }
 
     private fun releaseCodecLocked() {
         configured = false
-        try {
-            codec?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            codec?.release()
-        } catch (_: Exception) {
-        }
+        codecGen.incrementAndGet()
+        val t = outputThread
+        outputThread = null
+        val oldMc = codec
         codec = null
+        if (t != null) {
+            t.interrupt()
+            runCatching { t.join(50L) }
+        }
+        try {
+            oldMc?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            oldMc?.release()
+        } catch (_: Exception) {
+        }
     }
 
     fun release() {

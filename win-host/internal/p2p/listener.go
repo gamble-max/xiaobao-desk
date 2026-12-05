@@ -42,6 +42,7 @@ type Listener struct {
 	certSHA     string
 	udpMu       sync.RWMutex
 	udpSessions map[uint64]*udpSession
+	onReady     func()
 }
 
 func NewListener(addr string, tlsCfg *tls.Config, handler ConnHandler) *Listener {
@@ -52,6 +53,11 @@ func NewListener(addr string, tlsCfg *tls.Config, handler ConnHandler) *Listener
 		listenPort:  21118,
 		udpSessions: make(map[uint64]*udpSession),
 	}
+}
+
+// SetOnReady registers a callback invoked once the primary TCP listener is bound and ready.
+func (l *Listener) SetOnReady(fn func()) {
+	l.onReady = fn
 }
 
 // ListenPort returns the configured UDP/TCP listen port.
@@ -134,6 +140,9 @@ func (l *Listener) Serve(ctx context.Context) error {
 		return err
 	}
 	defer ln.Close()
+	if l.onReady != nil {
+		l.onReady()
+	}
 
 	// Also listen on UDP for hole-punch coordination packets
 	if udpAddr, err := net.ResolveUDPAddr("udp", l.addr); err == nil {
@@ -160,6 +169,9 @@ func (l *Listener) serveWindowsBypassTUN(ctx context.Context, port int) error {
 		return err
 	}
 	defer ln4.Close()
+	if l.onReady != nil {
+		l.onReady()
+	}
 
 	var udpConn4 *net.UDPConn
 	var lnLo6 net.Listener
